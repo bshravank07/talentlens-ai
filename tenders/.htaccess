@@ -1,0 +1,22 @@
+# GovTender AI (/tenders) — ResellerClub Multi Domain Linux Hosting (Apache / cPanel)
+Options -Indexes
+
+<IfModule mod_rewrite.c>
+    RewriteEngine On
+
+    # Block direct web access to private folders & sensitive files
+    RewriteRule ^(app|data|cron)(/|$) - [F,L,NC]
+    RewriteRule ^(\.env|\.env\.example|\.htaccess|.*\.db|.*\.db-wal|.*\.db-shm|.*\.sqlite|.*\.sqlite-wal|.*\.sqlite-shm|.*\.sql|.*\.lock)$ - [F,L,NC]
+
+    # Route /tenders/api/* cleanly to api.php without conflicting with refrly.com's root /api/*
+    RewriteRule ^api/(.*)$ api.php?route=$1 [QSA,L]
+</IfModule>
+
+<IfModule mod_headers.c>
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
+# Pass Authorization header through CGI/FastCGI/PHP-FPM on cPanel
+SetEnvIf Authorization "(.*)" HTTP_AUTHORIZATION=$1

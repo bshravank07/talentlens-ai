@@ -1,0 +1,12 @@
+RewriteEngine On
+
+# Pass Authorization header through to PHP on cPanel CGI/FPM
+RewriteCond %{HTTP:Authorization} ^(.*)
+RewriteRule .* - [e=HTTP_AUTHORIZATION:%1]
+
+# Block direct web access to api/src/*
+RewriteRule ^src/ - [F,L]
+
+# Route all /api/* requests to api/index.php
+RewriteCond %{REQUEST_FILENAME} !-f
+RewriteRule ^ index.php [QSA,L]

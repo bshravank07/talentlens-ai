@@ -1,0 +1,33 @@
+# TalentLens AI — ResellerClub Apache / cPanel Configuration (https://refrly.com)
+Options -Indexes
+
+RewriteEngine On
+
+# Force HTTPS in production on refrly.com (uncomment once SSL certificate is active in cPanel)
+# RewriteCond %{HTTPS} !=on
+# RewriteRule ^ https://%{HTTP_HOST}%{REQUEST_URI} [L,R=301]
+
+# Pass Authorization header through to PHP on cPanel CGI / PHP-FPM
+RewriteCond %{HTTP:Authorization} ^(.*)
+RewriteRule .* - [e=HTTP_AUTHORIZATION:%1]
+
+# Block direct HTTP access to sensitive files and directories
+RewriteRule ^(\.env|\.env\.example|\.user\.ini|\.git|storage/|database/|runtime/|scripts/|dist/|api/src/|tenders/(app|data|cron)/|config/limitations\.php|config/limitations\.mjs) - [F,L,NC]
+RewriteRule \.(sqlite|sqlite-wal|sqlite-shm|db|sql|mjs|lock|log|ini)$ - [F,L,NC]
+
+# Route /api/* requests to PHP front controller
+RewriteRule ^api(/.*)?$ api/index.php [QSA,L]
+
+# Security headers
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+    Header always set X-Frame-Options "SAMEORIGIN"
+    Header always set Referrer-Policy "strict-origin-when-cross-origin"
+</IfModule>
+
+# Upload limits for batch resume screening & editing (where allowed by cPanel PHP handler)
+<IfModule mod_php.c>
+    php_value upload_max_filesize 25M
+    php_value post_max_size 64M
+    php_value max_execution_time 180
+</IfModule>

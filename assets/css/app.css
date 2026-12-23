@@ -1,0 +1,127 @@
+/* TalentLens AI — Enterprise Design System & Component Refinements */
+
+:root {
+  --navy-900: #0B1F3A;
+  --brand-600: #2563EB;
+  --border-subtle: #E2E8F0;
+}
+
+.nav-link.active {
+  color: #1D4ED8;
+  background-color: #EFF6FF;
+  font-weight: 600;
+}
+
+.sidebar-link {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  padding: 0.65rem 0.9rem;
+  border-radius: 0.65rem;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: #475569;
+  transition: all 0.15s ease;
+  text-align: left;
+}
+.sidebar-link:hover {
+  background-color: #F1F5F9;
+  color: #0B1F3A;
+}
+.sidebar-link.active {
+  background-color: #EFF6FF;
+  color: #1D4ED8;
+  font-weight: 600;
+  box-shadow: inset 3px 0 0 #2563EB;
+}
+
+.dropzone {
+  border: 2px dashed #CBD5E1;
+  transition: border-color 0.18s ease, background-color 0.18s ease;
+}
+.dropzone:hover,
+.dropzone.dragover {
+  border-color: #2563EB;
+  background-color: #EFF6FF;
+}
+
+.data-table th {
+  font-size: 0.72rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: #64748B;
+  background-color: #F8FAFC;
+  white-space: nowrap;
+}
+.data-table td {
+  vertical-align: middle;
+}
+.data-table tbody tr {
+  transition: background-color 0.12s ease;
+}
+.data-table tbody tr:hover {
+  background-color: #F8FAFC;
+}
+
+.match-bar-track {
+  height: 6px;
+  border-radius: 9999px;
+  background-color: #E2E8F0;
+  overflow: hidden;
+}
+.match-bar-fill {
+  height: 100%;
+  border-radius: 9999px;
+  transition: width 0.35s ease;
+}
+
+.toast-item {
+  animation: toastSlideIn 0.22s ease-out forwards;
+}
+@keyframes toastSlideIn {
+  from { opacity: 0; transform: translateY(10px) scale(0.98); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.drawer-panel {
+  animation: drawerSlideIn 0.22s ease-out forwards;
+}
+@keyframes drawerSlideIn {
+  from { transform: translateX(100%); }
+  to { transform: translateX(0); }
+}
+
+.spinner {
+  width: 18px;
+  height: 18px;
+  border: 2.5px solid rgba(255, 255, 255, 0.35);
+  border-top-color: #FFFFFF;
+  border-radius: 50%;
+  animation: spin 0.7s linear infinite;
+  display: inline-block;
+}
+.spinner-dark {
+  border-color: rgba(37, 99, 235, 0.2);
+  border-top-color: #2563EB;
+}
+@keyframes spin {
+  to { transform: rotate(360deg); }
+}
+
+/* Custom thin scrollbars for tables and drawers */
+::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: #CBD5E1;
+  border-radius: 9999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: #94A3B8;
+}

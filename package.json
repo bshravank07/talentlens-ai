@@ -1,0 +1,17 @@
+{
+  "name": "talentlens-ai",
+  "version": "1.0.0",
+  "description": "TalentLens AI — Recruitment Intelligence & Resume Branding Platform for Visual IT Solutions Pvt Ltd (refrly.com)",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "migrate": "node database/migrate.mjs",
+    "start": "node server.mjs",
+    "dev": "node server.mjs",
+    "crawl:tenders": "node scripts/crawl-tenders.mjs",
+    "build:resellerclub": "node scripts/build-resellerclub.mjs"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  }
+}

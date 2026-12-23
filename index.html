@@ -1,0 +1,87 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TalentLens AI — Visual IT Solutions Pvt Ltd | refrly.com</title>
+  <meta name="description" content="TalentLens AI by Visual IT Solutions Pvt Ltd — Multi-perspective AI resume screening, JD intelligence, and privacy-safe resume branding for enterprise IT staffing." />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@600;700;800&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+            display: ['Plus Jakarta Sans', 'Inter', 'system-ui', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'monospace'],
+          },
+          colors: {
+            navy: {
+              950: '#061325',
+              900: '#0B1F3A',
+              800: '#132D52',
+              700: '#1E3F6E',
+            },
+            brand: {
+              50: '#EFF6FF',
+              100: '#DBEAFE',
+              500: '#3B82F6',
+              600: '#2563EB',
+              700: '#1D4ED8',
+            },
+          },
+        },
+      },
+    };
+  </script>
+  <link rel="stylesheet" href="/assets/css/app.css" />
+</head>
+<body class="bg-slate-50 text-slate-900 font-sans antialiased min-h-screen flex flex-col">
+  <!-- Persistent Top Navigation Bar -->
+  <header id="top-nav" class="sticky top-0 z-40 bg-white/95 backdrop-blur border-b border-slate-200/80">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
+      <a href="#/" data-route="/" class="flex items-center gap-3 group">
+        <div class="w-9 h-9 rounded-xl bg-gradient-to-br from-navy-900 via-brand-700 to-sky-500 flex items-center justify-center shadow-sm">
+          <svg class="w-5 h-5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+            <path stroke-linecap="round" stroke-linejoin="round" d="M4 6l6.5 13h3L20 6" />
+            <circle cx="18" cy="18" r="2.5" fill="#38BDF8" stroke="none" />
+          </svg>
+        </div>
+        <div class="leading-tight">
+          <div class="flex items-center gap-2">
+            <span class="font-display font-extrabold text-lg tracking-tight text-navy-900">TalentLens <span class="text-brand-600">AI</span></span>
+            <span class="hidden sm:inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold uppercase tracking-wider bg-brand-50 text-brand-700 border border-brand-100">refrly.com</span>
+          </div>
+          <p class="text-[11px] font-medium text-slate-500 -mt-0.5">Visual IT Solutions Pvt Ltd</p>
+        </div>
+      </a>
+
+      <nav class="flex items-center gap-1 sm:gap-2" id="primary-nav">
+        <a href="#/" data-nav="home" class="nav-link px-3.5 py-2 rounded-lg text-sm font-medium text-slate-600 hover:text-navy-900 hover:bg-slate-100 transition">Home</a>
+        <a href="/tenders" data-nav="tenders" class="nav-link px-3.5 py-2 rounded-lg text-sm font-medium text-slate-600 hover:text-navy-900 hover:bg-slate-100 transition">Tenders</a>
+        <a href="#/user-login" data-nav="user-login" class="nav-link px-3.5 py-2 rounded-lg text-sm font-medium text-slate-600 hover:text-navy-900 hover:bg-slate-100 transition">User Login</a>
+        <a href="#/admin-login" data-nav="admin-login" class="nav-link px-3.5 py-2 rounded-lg text-sm font-medium text-slate-600 hover:text-navy-900 hover:bg-slate-100 transition">Admin Login</a>
+      </nav>
+
+      <div id="nav-auth-slot" class="hidden items-center gap-2.5"></div>
+    </div>
+  </header>
+
+  <!-- Main Application Viewport -->
+  <main id="app-root" class="flex-1 flex flex-col"></main>
+
+  <!-- Global Modal Container -->
+  <div id="modal-root" class="fixed inset-0 z-50 hidden"></div>
+
+  <!-- Global Slide-Over Drawer Container (Full Resume Insights) -->
+  <div id="drawer-root" class="fixed inset-0 z-50 hidden"></div>
+
+  <!-- Toast Notification Stack -->
+  <div id="toast-root" class="fixed bottom-5 right-5 z-[60] flex flex-col gap-2.5 max-w-sm w-full pointer-events-none"></div>
+
+  <script type="module" src="/assets/js/app.js"></script>
+</body>
+</html>

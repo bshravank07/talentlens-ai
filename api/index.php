@@ -1,0 +1,1125 @@
+<?php
+declare(strict_types=1);
+
+// TalentLens AI — PHP 8+ / PDO SQLite REST API Front Controller (ResellerClub cPanel ready)
+
+error_reporting(E_ALL);
+ini_set('display_errors', '0');
+
+require_once __DIR__ . '/src/Config.php';
+require_once dirname(__DIR__) . '/config/limitations.php';
+require_once __DIR__ . '/src/Response.php';
+require_once __DIR__ . '/src/Crypto.php';
+require_once __DIR__ . '/src/Database.php';
+require_once __DIR__ . '/src/Auth.php';
+require_once __DIR__ . '/src/DocumentParser.php';
+require_once __DIR__ . '/src/PdfGenerator.php';
+require_once __DIR__ . '/src/ResumeEditor.php';
+require_once __DIR__ . '/src/LlmClient.php';
+require_once __DIR__ . '/src/ScreeningService.php';
+
+use TalentLens\{Auth, Config, Crypto, Database, DocumentParser, Limitations, LlmClient, Response, ResumeEditor, ScreeningService};
+
+header('X-Frame-Options: SAMEORIGIN');
+header('X-Content-Type-Options: nosniff');
+header('Referrer-Policy: strict-origin-when-cross-origin');
+
+$method = strtoupper($_SERVER['REQUEST_METHOD'] ?? 'GET');
+if ($method === 'OPTIONS') {
+    http_response_code(204);
+    exit;
+}
+
+// Parse request path relative to /api (supports root domain refrly.com or subdirectory)
+$requestUri = parse_url($_SERVER['REQUEST_URI'] ?? '/', PHP_URL_PATH) ?: '/';
+$path = preg_replace('#^.*?/api(?:/index\.php)?/?#', '/', $requestUri);
+$path = '/' . trim((string)$path, '/');
+
+try {
+    $pdo = Database::pdo();
+
+    // -------------------------------------------------------------------------
+    // PUBLIC HEALTH & LIMITATIONS CONFIG (never exposes keys or sensitive data)
+    // -------------------------------------------------------------------------
+    if ($method === 'GET' && $path === '/health') {
+        Response::json([
+            'ok' => true,
+            'app' => Config::get('APP_NAME', 'TalentLens AI'),
+            'company' => Config::get('APP_COMPANY', 'Visual IT Solutions Pvt Ltd'),
+            'runtime' => 'php-' . PHP_VERSION,
+            'db_ready' => true,
+        ]);
+    }
+
+    if ($method === 'GET' && $path === '/config/limitations') {
+        Response::json([
+            'ok' => true,
+            'limits' => Limitations::get($pdo),
+        ]);
+    }
+
+    // -------------------------------------------------------------------------
+    // AUTHENTICATION ENDPOINTS
+    // -------------------------------------------------------------------------
+    if ($method === 'POST' && $path === '/auth/login') {
+        $body = Response::readJsonBody();
+        $email = strtolower(trim((string)($body['email'] ?? '')));
+        $password = (string)($body['password'] ?? '');
+        $portal = strtolower(trim((string)($body['portal'] ?? 'user')));
+
+        if ($email === '' || $password === '') {
+            Response::json(['error' => 'Email and password are required.'], 400);
+        }
+
+        $stmt = $pdo->prepare('SELECT * FROM users WHERE email = ? LIMIT 1');
+        $stmt->execute([$email]);
+        $user = $stmt->fetch();
+
+        if (!$user || !Crypto::verifyPassword($password, (string)$user['password_hash'])) {
+            Response::json(['error' => 'Invalid email or password.'], 401);
+        }
+        if ((int)$user['is_active'] !== 1) {
+            Response::json(['error' => 'This account has been deactivated. Contact your Visual IT administrator.'], 403);
+        }
+        if ($portal === 'admin' && $user['role'] !== 'admin') {
+            Response::json(['error' => 'This account does not have Administrator access. Please use User Login.'], 403);
+        }
+
+        $pdo->prepare('UPDATE users SET last_login_at = ?, updated_at = ? WHERE id = ?')
+            ->execute([gmdate('Y-m-d\TH:i:s\Z'), gmdate('Y-m-d\TH:i:s\Z'), $user['id']]);
+
+        $token = Auth::createSession($pdo, (int)$user['id']);
+        Response::json([
+            'token' => $token,
+            'user' => [
+                'id' => (int)$user['id'],
+                'full_name' => $user['full_name'],
+                'email' => $user['email'],
+                'role' => $user['role'],
+                'is_active' => (int)$user['is_active'],
+            ],
+        ]);
+    }
+
+    if ($method === 'POST' && $path === '/auth/logout') {
+        Auth::revokeSession($pdo);
+        Response::json(['ok' => true]);
+    }
+
+    if ($method === 'GET' && $path === '/auth/me') {
+        $user = Auth::currentUser($pdo);
+        if (!$user) {
+            Response::json(['error' => 'Not authenticated.'], 401);
+        }
+        Response::json(['user' => $user]);
+    }
+
+    // -------------------------------------------------------------------------
+    // ADMIN PORTAL ENDPOINTS (strictly role === 'admin')
+    // -------------------------------------------------------------------------
+    if (str_starts_with($path, '/admin/')) {
+        $admin = Auth::requireAdmin($pdo);
+
+        // 1. Dashboard KPIs
+        if ($method === 'GET' && $path === '/admin/dashboard') {
+            $totalJds = (int)$pdo->query('SELECT COUNT(*) FROM job_descriptions')->fetchColumn();
+            $totalResumes = (int)$pdo->query('SELECT COUNT(*) FROM resumes')->fetchColumn();
+            $avgMatch = (float)$pdo->query('SELECT COALESCE(ROUND(AVG(match_percentage), 1), 0) FROM resumes')->fetchColumn();
+            $activeUsers = (int)$pdo->query('SELECT COUNT(*) FROM users WHERE is_active = 1')->fetchColumn();
+            $totalUsers = (int)$pdo->query('SELECT COUNT(*) FROM users')->fetchColumn();
+            $editedCount = (int)$pdo->query('SELECT COUNT(*) FROM edited_resumes')->fetchColumn();
+
+            $activeProv = $pdo->query('SELECT * FROM llm_providers WHERE is_active = 1 LIMIT 1')->fetch();
+            $providerSummary = null;
+            if ($activeProv) {
+                $resolved = LlmClient::resolveProviderKey($activeProv);
+                $providerSummary = [
+                    'id' => (int)$activeProv['id'],
+                    'provider_key' => $activeProv['provider_key'],
+                    'display_name' => $activeProv['display_name'],
+                    'model_name' => $activeProv['model_name'],
+                    'is_enabled' => (int)$activeProv['is_enabled'] === 1,
+                    'has_key' => $resolved['key'] !== '',
+                    'key_source' => $resolved['source'],
+                    'last_test_status' => $activeProv['last_test_status'],
+                    'last_tested_at' => $activeProv['last_tested_at'],
+                ];
+            }
+
+            $distStmt = $pdo->query("
+                SELECT
+                    SUM(CASE WHEN match_percentage >= 80 THEN 1 ELSE 0 END) AS strong_fit,
+                    SUM(CASE WHEN match_percentage >= 60 AND match_percentage < 80 THEN 1 ELSE 0 END) AS good_fit,
+                    SUM(CASE WHEN match_percentage >= 40 AND match_percentage < 60 THEN 1 ELSE 0 END) AS moderate_fit,
+                    SUM(CASE WHEN match_percentage < 40 THEN 1 ELSE 0 END) AS low_fit
+                FROM resumes
+            ");
+            $dist = $distStmt->fetch() ?: ['strong_fit' => 0, 'good_fit' => 0, 'moderate_fit' => 0, 'low_fit' => 0];
+
+            $recent = $pdo->query("
+                SELECT r.id, r.candidate_name, r.match_percentage, r.candidate_experience_label, r.created_at,
+                       j.company_name AS jd_company_name, j.role_title AS jd_role_title,
+                       si.overall_verdict
+                FROM resumes r
+                JOIN job_descriptions j ON j.id = r.jd_id
+                LEFT JOIN screening_insights si ON si.resume_id = r.id
+                ORDER BY r.created_at DESC
+                LIMIT 6
+            ")->fetchAll();
+
+            Response::json([
+                'kpis' => [
+                    'total_jds' => $totalJds,
+                    'total_resumes' => $totalResumes,
+                    'avg_match_pct' => $avgMatch,
+                    'active_users' => $activeUsers,
+                    'total_users' => $totalUsers,
+                    'edited_resumes_count' => $editedCount,
+                ],
+                'active_provider' => $providerSummary,
+                'match_distribution' => array_map('intval', $dist),
+                'recent_screenings' => $recent,
+            ]);
+        }
+
+        // 2. User Control CRUD
+        if ($method === 'GET' && $path === '/admin/users') {
+            $search = trim((string)($_GET['search'] ?? ''));
+            $role = trim((string)($_GET['role'] ?? ''));
+            $status = trim((string)($_GET['status'] ?? ''));
+            $page = max(1, (int)($_GET['page'] ?? 1));
+            $perPage = min(100, max(5, (int)($_GET['per_page'] ?? 10)));
+
+            $where = [];
+            $params = [];
+            if ($search !== '') {
+                $where[] = '(full_name LIKE ? OR email LIKE ?)';
+                $params[] = "%{$search}%";
+                $params[] = "%{$search}%";
+            }
+            if ($role !== '' && in_array($role, ['admin', 'user'], true)) {
+                $where[] = 'role = ?';
+                $params[] = $role;
+            }
+            if ($status === 'active' || $status === 'inactive') {
+                $where[] = 'is_active = ?';
+                $params[] = $status === 'active' ? 1 : 0;
+            }
+            $whereSql = $where ? 'WHERE ' . implode(' AND ', $where) : '';
+
+            $countStmt = $pdo->prepare("SELECT COUNT(*) FROM users {$whereSql}");
+            $countStmt->execute($params);
+            $total = (int)$countStmt->fetchColumn();
+
+            $offset = ($page - 1) * $perPage;
+            $stmt = $pdo->prepare("SELECT id, full_name, email, role, is_active, last_login_at, created_at FROM users {$whereSql} ORDER BY id DESC LIMIT ? OFFSET ?");
+            $stmt->execute([...$params, $perPage, $offset]);
+            Response::json([
+                'items' => $stmt->fetchAll(),
+                'total' => $total,
+                'page' => $page,
+                'per_page' => $perPage,
+            ]);
+        }
+
+        if ($method === 'POST' && $path === '/admin/users') {
+            $b = Response::readJsonBody();
+            $fullName = trim((string)($b['full_name'] ?? ''));
+            $email = strtolower(trim((string)($b['email'] ?? '')));
+            $password = (string)($b['password'] ?? '');
+            $role = in_array(($b['role'] ?? 'user'), ['admin', 'user'], true) ? $b['role'] : 'user';
+            $isActive = isset($b['is_active']) ? ((int)(bool)$b['is_active']) : 1;
+
+            if ($fullName === '' || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 8) {
+                Response::json(['error' => 'Valid full name, email, and password (minimum 8 characters) are required.'], 400);
+            }
+            $exists = $pdo->prepare('SELECT id FROM users WHERE email = ?');
+            $exists->execute([$email]);
+            if ($exists->fetch()) {
+                Response::json(['error' => 'An account with this email already exists.'], 409);
+            }
+            $stmt = $pdo->prepare('INSERT INTO users (full_name, email, password_hash, role, is_active) VALUES (?, ?, ?, ?, ?)');
+            $stmt->execute([$fullName, $email, Crypto::hashPassword($password), $role, $isActive]);
+            Response::json(['id' => (int)$pdo->lastInsertId(), 'ok' => true], 201);
+        }
+
+        if ($method === 'PUT' && preg_match('#^/admin/users/(\d+)$#', $path, $m)) {
+            $uid = (int)$m[1];
+            $b = Response::readJsonBody();
+            $stmt = $pdo->prepare('SELECT * FROM users WHERE id = ?');
+            $stmt->execute([$uid]);
+            $existing = $stmt->fetch();
+            if (!$existing) {
+                Response::json(['error' => 'User not found.'], 404);
+            }
+            $fullName = trim((string)($b['full_name'] ?? $existing['full_name']));
+            $email = strtolower(trim((string)($b['email'] ?? $existing['email'])));
+            $role = in_array(($b['role'] ?? $existing['role']), ['admin', 'user'], true) ? ($b['role'] ?? $existing['role']) : $existing['role'];
+            $isActive = isset($b['is_active']) ? ((int)(bool)$b['is_active']) : (int)$existing['is_active'];
+
+            if ($uid === (int)$admin['id'] && ($isActive === 0 || $role !== 'admin')) {
+                Response::json(['error' => 'You cannot deactivate or demote your own currently logged-in Admin account.'], 400);
+            }
+            if ($fullName === '' || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                Response::json(['error' => 'Valid full name and email are required.'], 400);
+            }
+
+            $upd = $pdo->prepare('UPDATE users SET full_name = ?, email = ?, role = ?, is_active = ?, updated_at = ? WHERE id = ?');
+            $upd->execute([$fullName, $email, $role, $isActive, gmdate('Y-m-d\TH:i:s\Z'), $uid]);
+            if ($isActive === 0) {
+                $pdo->prepare('DELETE FROM user_sessions WHERE user_id = ?')->execute([$uid]);
+            }
+            Response::json(['ok' => true]);
+        }
+
+        if ($method === 'POST' && preg_match('#^/admin/users/(\d+)/reset-password$#', $path, $m)) {
+            $uid = (int)$m[1];
+            $b = Response::readJsonBody();
+            $newPass = (string)($b['new_password'] ?? '');
+            if (strlen($newPass) < 8) {
+                Response::json(['error' => 'New password must be at least 8 characters.'], 400);
+            }
+            $upd = $pdo->prepare('UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?');
+            $upd->execute([Crypto::hashPassword($newPass), gmdate('Y-m-d\TH:i:s\Z'), $uid]);
+            if ($upd->rowCount() === 0) {
+                Response::json(['error' => 'User not found.'], 404);
+            }
+            $pdo->prepare('DELETE FROM user_sessions WHERE user_id = ?')->execute([$uid]);
+            Response::json(['ok' => true]);
+        }
+
+        if ($method === 'DELETE' && preg_match('#^/admin/users/(\d+)$#', $path, $m)) {
+            $uid = (int)$m[1];
+            if ($uid === (int)$admin['id']) {
+                Response::json(['error' => 'You cannot delete your own currently logged-in Admin account.'], 400);
+            }
+            $del = $pdo->prepare('DELETE FROM users WHERE id = ?');
+            $del->execute([$uid]);
+            Response::json(['ok' => true]);
+        }
+
+        // 3. LLM Provider & Encrypted API Key Manager
+        if ($method === 'GET' && $path === '/admin/llm-providers') {
+            $rows = $pdo->query('SELECT * FROM llm_providers ORDER BY is_active DESC, id ASC')->fetchAll();
+            $items = array_map(static function (array $r): array {
+                $resolved = LlmClient::resolveProviderKey($r);
+                return [
+                    'id' => (int)$r['id'],
+                    'provider_key' => $r['provider_key'],
+                    'display_name' => $r['display_name'],
+                    'provider_type' => $r['provider_type'],
+                    'api_base_url' => $r['api_base_url'],
+                    'model_name' => $r['model_name'],
+                    'env_key_name' => $r['env_key_name'],
+                    'has_key' => $resolved['key'] !== '',
+                    'key_source' => $resolved['source'],
+                    'api_key_masked' => $resolved['masked'],
+                    'is_enabled' => (int)$r['is_enabled'] === 1,
+                    'is_active' => (int)$r['is_active'] === 1,
+                    'last_tested_at' => $r['last_tested_at'],
+                    'last_test_status' => $r['last_test_status'],
+                    'last_test_message' => $r['last_test_message'],
+                    'updated_at' => $r['updated_at'],
+                ];
+            }, $rows);
+            Response::json(['items' => $items]);
+        }
+
+        if ($method === 'POST' && $path === '/admin/llm-providers') {
+            $b = Response::readJsonBody();
+            $providerKey = strtolower(preg_replace('/[^a-zA-Z0-9_\-]/', '', trim((string)($b['provider_key'] ?? ''))));
+            $displayName = trim((string)($b['display_name'] ?? ''));
+            $providerType = (string)($b['provider_type'] ?? 'openai_compatible');
+            $baseUrl = trim((string)($b['api_base_url'] ?? ''));
+            $modelName = trim((string)($b['model_name'] ?? ''));
+            $envKeyName = trim((string)($b['env_key_name'] ?? ''));
+            $rawKey = trim((string)($b['api_key'] ?? ''));
+            $isEnabled = isset($b['is_enabled']) ? (int)(bool)$b['is_enabled'] : 1;
+            $isActive = isset($b['is_active']) ? (int)(bool)$b['is_active'] : 0;
+
+            if ($providerKey === '' || $displayName === '' || $baseUrl === '' || $modelName === '') {
+                Response::json(['error' => 'Provider key, display name, base URL, and model name are required.'], 400);
+            }
+            if (!in_array($providerType, ['gemini', 'openai', 'anthropic', 'openai_compatible'], true)) {
+                Response::json(['error' => 'Invalid provider_type.'], 400);
+            }
+            $enc = $rawKey !== '' ? Crypto::encryptSecret($rawKey) : null;
+            $masked = $rawKey !== '' ? Crypto::maskSecret($rawKey) : null;
+
+            if ($isActive === 1) {
+                $pdo->exec('UPDATE llm_providers SET is_active = 0');
+                $isEnabled = 1;
+            }
+            $stmt = $pdo->prepare('INSERT INTO llm_providers (provider_key, display_name, provider_type, api_base_url, model_name, env_key_name, api_key_encrypted, api_key_masked, is_enabled, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)');
+            $stmt->execute([$providerKey, $displayName, $providerType, $baseUrl, $modelName, $envKeyName ?: null, $enc, $masked, $isEnabled, $isActive]);
+            Response::json(['id' => (int)$pdo->lastInsertId(), 'ok' => true], 201);
+        }
+
+        if ($method === 'PUT' && preg_match('#^/admin/llm-providers/(\d+)$#', $path, $m)) {
+            $pid = (int)$m[1];
+            $stmt = $pdo->prepare('SELECT * FROM llm_providers WHERE id = ?');
+            $stmt->execute([$pid]);
+            $existing = $stmt->fetch();
+            if (!$existing) {
+                Response::json(['error' => 'LLM provider not found.'], 404);
+            }
+            $b = Response::readJsonBody();
+            $displayName = trim((string)($b['display_name'] ?? $existing['display_name']));
+            $providerType = in_array(($b['provider_type'] ?? $existing['provider_type']), ['gemini', 'openai', 'anthropic', 'openai_compatible'], true)
+                ? ($b['provider_type'] ?? $existing['provider_type'])
+                : $existing['provider_type'];
+            $baseUrl = trim((string)($b['api_base_url'] ?? $existing['api_base_url']));
+            $modelName = trim((string)($b['model_name'] ?? $existing['model_name']));
+            $envKeyName = array_key_exists('env_key_name', $b) ? trim((string)$b['env_key_name']) : $existing['env_key_name'];
+            $isEnabled = array_key_exists('is_enabled', $b) ? (int)(bool)$b['is_enabled'] : (int)$existing['is_enabled'];
+            $isActive = array_key_exists('is_active', $b) ? (int)(bool)$b['is_active'] : (int)$existing['is_active'];
+
+            $enc = $existing['api_key_encrypted'];
+            $masked = $existing['api_key_masked'];
+            if (!empty($b['clear_api_key'])) {
+                $enc = null;
+                $masked = null;
+            } elseif (isset($b['api_key']) && trim((string)$b['api_key']) !== '') {
+                $rawKey = trim((string)$b['api_key']);
+                $enc = Crypto::encryptSecret($rawKey);
+                $masked = Crypto::maskSecret($rawKey);
+            }
+
+            if ($isActive === 1) {
+                $pdo->exec('UPDATE llm_providers SET is_active = 0');
+                $isEnabled = 1;
+            }
+            if ($isEnabled === 0) {
+                $isActive = 0;
+            }
+
+            $upd = $pdo->prepare('UPDATE llm_providers SET display_name = ?, provider_type = ?, api_base_url = ?, model_name = ?, env_key_name = ?, api_key_encrypted = ?, api_key_masked = ?, is_enabled = ?, is_active = ?, updated_at = ? WHERE id = ?');
+            $upd->execute([$displayName, $providerType, $baseUrl, $modelName, $envKeyName ?: null, $enc, $masked, $isEnabled, $isActive, gmdate('Y-m-d\TH:i:s\Z'), $pid]);
+            Response::json(['ok' => true]);
+        }
+
+        if ($method === 'POST' && preg_match('#^/admin/llm-providers/(\d+)/activate$#', $path, $m)) {
+            $pid = (int)$m[1];
+            $exists = $pdo->prepare('SELECT id FROM llm_providers WHERE id = ?');
+            $exists->execute([$pid]);
+            if (!$exists->fetch()) {
+                Response::json(['error' => 'Provider not found.'], 404);
+            }
+            $pdo->exec('UPDATE llm_providers SET is_active = 0');
+            $pdo->prepare('UPDATE llm_providers SET is_active = 1, is_enabled = 1, updated_at = ? WHERE id = ?')
+                ->execute([gmdate('Y-m-d\TH:i:s\Z'), $pid]);
+            Response::json(['ok' => true]);
+        }
+
+        if ($method === 'POST' && preg_match('#^/admin/llm-providers/(\d+)/test$#', $path, $m)) {
+            $pid = (int)$m[1];
+            $stmt = $pdo->prepare('SELECT * FROM llm_providers WHERE id = ?');
+            $stmt->execute([$pid]);
+            $provider = $stmt->fetch();
+            if (!$provider) {
+                Response::json(['error' => 'Provider not found.'], 404);
+            }
+            $b = Response::readJsonBody();
+            $overrideKey = isset($b['api_key']) && trim((string)$b['api_key']) !== '' ? trim((string)$b['api_key']) : null;
+            $now = gmdate('Y-m-d\TH:i:s\Z');
+            try {
+                $testRes = LlmClient::testConnection($provider, $overrideKey);
+                $msg = "Connected ({$testRes['latency_ms']} ms) using {$testRes['model']}";
+                $pdo->prepare('UPDATE llm_providers SET last_tested_at = ?, last_test_status = ?, last_test_message = ? WHERE id = ?')
+                    ->execute([$now, 'ok', $msg, $pid]);
+                Response::json($testRes + ['message' => $msg]);
+            } catch (\Throwable $e) {
+                $err = $e->getMessage();
+                $pdo->prepare('UPDATE llm_providers SET last_tested_at = ?, last_test_status = ?, last_test_message = ? WHERE id = ?')
+                    ->execute([$now, 'error', substr($err, 0, 400), $pid]);
+                Response::json(['ok' => false, 'error' => $err], (int)$e->getCode() >= 400 ? (int)$e->getCode() : 502);
+            }
+        }
+
+        if ($method === 'DELETE' && preg_match('#^/admin/llm-providers/(\d+)$#', $path, $m)) {
+            $pid = (int)$m[1];
+            $pdo->prepare('DELETE FROM llm_providers WHERE id = ?')->execute([$pid]);
+            Response::json(['ok' => true]);
+        }
+
+        // 4. Uploaded JDs Table
+        if ($method === 'GET' && $path === '/admin/jds') {
+            $search = trim((string)($_GET['search'] ?? ''));
+            $company = trim((string)($_GET['company'] ?? ''));
+            $minExp = $_GET['min_exp'] ?? '';
+            $page = max(1, (int)($_GET['page'] ?? 1));
+            $perPage = min(100, max(5, (int)($_GET['per_page'] ?? 10)));
+
+            $where = [];
+            $params = [];
+            if ($search !== '') {
+                $where[] = '(j.company_name LIKE ? OR j.role_title LIKE ? OR j.top_skills_json LIKE ? OR j.offered_package LIKE ?)';
+                $params = array_merge($params, ["%{$search}%", "%{$search}%", "%{$search}%", "%{$search}%"]);
+            }
+            if ($company !== '') {
+                $where[] = 'j.company_name LIKE ?';
+                $params[] = "%{$company}%";
+            }
+            if ($minExp !== '' && is_numeric($minExp)) {
+                $where[] = 'j.required_experience_years >= ?';
+                $params[] = (float)$minExp;
+            }
+            $whereSql = $where ? 'WHERE ' . implode(' AND ', $where) : '';
+
+            $countStmt = $pdo->prepare("SELECT COUNT(*) FROM job_descriptions j {$whereSql}");
+            $countStmt->execute($params);
+            $total = (int)$countStmt->fetchColumn();
+
+            $offset = ($page - 1) * $perPage;
+            $stmt = $pdo->prepare("
+                SELECT j.id, j.original_filename, j.company_name, j.role_title, j.top_skills_json,
+                       j.required_experience_years, j.required_experience_label, j.offered_package,
+                       j.location, j.employment_type, j.llm_provider_used, j.created_at,
+                       u.full_name AS uploaded_by_name,
+                       (SELECT COUNT(*) FROM resumes r WHERE r.jd_id = j.id) AS resume_count
+                FROM job_descriptions j
+                LEFT JOIN users u ON u.id = j.uploaded_by
+                {$whereSql}
+                ORDER BY j.created_at DESC
+                LIMIT ? OFFSET ?
+            ");
+            $stmt->execute([...$params, $perPage, $offset]);
+            $rows = array_map(static function (array $r): array {
+                $r['top_skills'] = json_decode((string)$r['top_skills_json'], true) ?: [];
+                unset($r['top_skills_json']);
+                return $r;
+            }, $stmt->fetchAll());
+
+            Response::json(['items' => $rows, 'total' => $total, 'page' => $page, 'per_page' => $perPage]);
+        }
+
+        if ($method === 'GET' && preg_match('#^/admin/jds/(\d+)$#', $path, $m)) {
+            $stmt = $pdo->prepare('SELECT * FROM job_descriptions WHERE id = ?');
+            $stmt->execute([(int)$m[1]]);
+            $jd = $stmt->fetch();
+            if (!$jd) {
+                Response::json(['error' => 'Job description not found.'], 404);
+            }
+            $jd['top_skills'] = json_decode((string)$jd['top_skills_json'], true) ?: [];
+            $jd['parsed'] = json_decode((string)$jd['parsed_json'], true) ?: [];
+            Response::json(['jd' => $jd]);
+        }
+
+        if ($method === 'PUT' && preg_match('#^/admin/jds/(\d+)$#', $path, $m)) {
+            $id = (int)$m[1];
+            $b = Response::readJsonBody();
+            $skills = is_array($b['top_skills'] ?? null)
+                ? array_values(array_filter(array_map('trim', $b['top_skills'])))
+                : array_values(array_filter(array_map('trim', explode(',', (string)($b['top_skills'] ?? '')))));
+            $reqExpYears = isset($b['required_experience_years']) && is_numeric($b['required_experience_years'])
+                ? (float)$b['required_experience_years'] : null;
+
+            $upd = $pdo->prepare('UPDATE job_descriptions SET company_name = ?, role_title = ?, top_skills_json = ?, required_experience_years = ?, required_experience_label = ?, offered_package = ?, location = ?, employment_type = ?, updated_at = ? WHERE id = ?');
+            $upd->execute([
+                trim((string)($b['company_name'] ?? 'Not Specified')),
+                trim((string)($b['role_title'] ?? 'Untitled Role')),
+                json_encode($skills, JSON_UNESCAPED_UNICODE),
+                $reqExpYears,
+                trim((string)($b['required_experience_label'] ?? ($reqExpYears !== null ? "{$reqExpYears} years" : 'Not Specified'))),
+                trim((string)($b['offered_package'] ?? 'Not Specified')),
+                trim((string)($b['location'] ?? 'Not Specified')),
+                trim((string)($b['employment_type'] ?? 'Full-Time')),
+                gmdate('Y-m-d\TH:i:s\Z'),
+                $id,
+            ]);
+            Response::json(['ok' => true]);
+        }
+
+        if ($method === 'DELETE' && preg_match('#^/admin/jds/(\d+)$#', $path, $m)) {
+            $pdo->prepare('DELETE FROM job_descriptions WHERE id = ?')->execute([(int)$m[1]]);
+            Response::json(['ok' => true]);
+        }
+
+        // 5. Uploaded Resumes Table & Full Insights
+        if ($method === 'GET' && $path === '/admin/resumes') {
+            $search = trim((string)($_GET['search'] ?? ''));
+            $jdId = $_GET['jd_id'] ?? '';
+            $minMatch = $_GET['min_match'] ?? '';
+            $page = max(1, (int)($_GET['page'] ?? 1));
+            $perPage = min(100, max(5, (int)($_GET['per_page'] ?? 10)));
+
+            $where = [];
+            $params = [];
+            if ($search !== '') {
+                $where[] = '(r.candidate_name LIKE ? OR r.candidate_email LIKE ? OR r.candidate_phone LIKE ? OR j.company_name LIKE ? OR j.role_title LIKE ? OR j.top_skills_json LIKE ?)';
+                $params = array_merge($params, array_fill(0, 6, "%{$search}%"));
+            }
+            if ($jdId !== '' && is_numeric($jdId)) {
+                $where[] = 'r.jd_id = ?';
+                $params[] = (int)$jdId;
+            }
+            if ($minMatch !== '' && is_numeric($minMatch)) {
+                $where[] = 'r.match_percentage >= ?';
+                $params[] = (float)$minMatch;
+            }
+            $whereSql = $where ? 'WHERE ' . implode(' AND ', $where) : '';
+
+            $countStmt = $pdo->prepare("SELECT COUNT(*) FROM resumes r JOIN job_descriptions j ON j.id = r.jd_id {$whereSql}");
+            $countStmt->execute($params);
+            $total = (int)$countStmt->fetchColumn();
+
+            $offset = ($page - 1) * $perPage;
+            $stmt = $pdo->prepare("
+                SELECT r.id, r.jd_id, r.original_filename, r.candidate_name, r.candidate_email, r.candidate_phone,
+                       r.candidate_experience_years, r.candidate_experience_label, r.current_role, r.match_percentage, r.created_at,
+                       j.company_name AS jd_company_name, j.role_title AS jd_role_title, j.top_skills_json AS jd_top_skills_json,
+                       j.required_experience_years AS jd_required_experience_years, j.required_experience_label AS jd_required_experience_label,
+                       j.offered_package AS jd_offered_package,
+                       si.overall_verdict
+                FROM resumes r
+                JOIN job_descriptions j ON j.id = r.jd_id
+                LEFT JOIN screening_insights si ON si.resume_id = r.id
+                {$whereSql}
+                ORDER BY r.created_at DESC, r.match_percentage DESC
+                LIMIT ? OFFSET ?
+            ");
+            $stmt->execute([...$params, $perPage, $offset]);
+            $rows = array_map(static function (array $r): array {
+                $r['jd_top_skills'] = json_decode((string)$r['jd_top_skills_json'], true) ?: [];
+                unset($r['jd_top_skills_json']);
+                return $r;
+            }, $stmt->fetchAll());
+
+            Response::json(['items' => $rows, 'total' => $total, 'page' => $page, 'per_page' => $perPage]);
+        }
+
+        if ($method === 'GET' && preg_match('#^/admin/resumes/(\d+)/insights$#', $path, $m)) {
+            $payload = loadFullResumeInsight($pdo, (int)$m[1]);
+            if (!$payload) {
+                Response::json(['error' => 'Resume insight not found.'], 404);
+            }
+            Response::json($payload);
+        }
+
+        if ($method === 'PUT' && preg_match('#^/admin/resumes/(\d+)$#', $path, $m)) {
+            $id = (int)$m[1];
+            $b = Response::readJsonBody();
+            $expYears = isset($b['candidate_experience_years']) && is_numeric($b['candidate_experience_years'])
+                ? (float)$b['candidate_experience_years'] : null;
+            $matchPct = isset($b['match_percentage']) && is_numeric($b['match_percentage'])
+                ? max(0.0, min(100.0, (float)$b['match_percentage'])) : 0.0;
+
+            $pdo->prepare('UPDATE resumes SET candidate_name = ?, candidate_email = ?, candidate_phone = ?, candidate_experience_years = ?, candidate_experience_label = ?, match_percentage = ?, updated_at = ? WHERE id = ?')
+                ->execute([
+                    trim((string)($b['candidate_name'] ?? 'Unknown Candidate')),
+                    trim((string)($b['candidate_email'] ?? '')),
+                    trim((string)($b['candidate_phone'] ?? '')),
+                    $expYears,
+                    trim((string)($b['candidate_experience_label'] ?? ($expYears !== null ? "{$expYears} years" : 'Not Specified'))),
+                    $matchPct,
+                    gmdate('Y-m-d\TH:i:s\Z'),
+                    $id,
+                ]);
+            $pdo->prepare('UPDATE screening_insights SET match_percentage = ?, updated_at = ? WHERE resume_id = ?')
+                ->execute([$matchPct, gmdate('Y-m-d\TH:i:s\Z'), $id]);
+            Response::json(['ok' => true]);
+        }
+
+        if ($method === 'DELETE' && preg_match('#^/admin/resumes/(\d+)$#', $path, $m)) {
+            $pdo->prepare('DELETE FROM resumes WHERE id = ?')->execute([(int)$m[1]]);
+            Response::json(['ok' => true]);
+        }
+
+        if ($method === 'PUT' && $path === '/admin/limitations') {
+            $b = Response::readJsonBody();
+            $allowedKeys = [
+                'max_screening_batch_size' => [1, 50],
+                'max_edit_batch_size' => [1, 50],
+                'max_file_size_mb' => [1, 25],
+                'max_total_upload_mb' => [5, 64],
+            ];
+            $now = gmdate('Y-m-d\TH:i:s\Z');
+            $stmt = $pdo->prepare('INSERT INTO app_settings (setting_key, setting_value, updated_at) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET setting_value = excluded.setting_value, updated_at = excluded.updated_at');
+            foreach ($allowedKeys as $key => [$min, $max]) {
+                if (isset($b[$key]) && is_numeric($b[$key])) {
+                    $clamped = max($min, min($max, (int)$b[$key]));
+                    $stmt->execute([$key, (string)$clamped, $now]);
+                }
+            }
+            Response::json(['ok' => true, 'limits' => Limitations::get($pdo)]);
+        }
+
+        Response::json(['error' => 'Admin endpoint not found.'], 404);
+    }
+
+    // -------------------------------------------------------------------------
+    // USER PORTAL ENDPOINTS (authenticated user or admin)
+    // -------------------------------------------------------------------------
+    if (str_starts_with($path, '/user/')) {
+        $user = Auth::requireUser($pdo);
+
+        if ($method === 'GET' && $path === '/user/provider-status') {
+            $prov = $pdo->query('SELECT * FROM llm_providers WHERE is_active = 1 AND is_enabled = 1 LIMIT 1')->fetch();
+            if (!$prov) {
+                Response::json([
+                    'ready' => false,
+                    'provider_name' => null,
+                    'model_name' => null,
+                    'message' => 'No active LLM provider is enabled. Ask an Admin to configure an LLM API key.',
+                ]);
+            }
+            $resolved = LlmClient::resolveProviderKey($prov);
+            Response::json([
+                'ready' => $resolved['key'] !== '',
+                'provider_name' => $prov['display_name'],
+                'model_name' => $prov['model_name'],
+                'message' => $resolved['key'] !== ''
+                    ? "Active engine: {$prov['display_name']} ({$prov['model_name']})"
+                    : "Active provider '{$prov['display_name']}' is missing an API key. Ask an Admin to configure it.",
+            ]);
+        }
+
+        // 1. Resume Screening (1 JD + Multiple Resumes -> Real LLM Evaluation)
+        if ($method === 'POST' && $path === '/user/screen') {
+            $limits = Limitations::get($pdo);
+
+            // Detect PHP post_max_size overflow cleanly
+            if (empty($_FILES) && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+                $msg = "Upload payload exceeds server limit (max {$limits['max_total_upload_mb']} MB total). Please upload smaller files or split into smaller batches.";
+                Response::json(['code' => 'FILE_TOO_LARGE', 'message' => $msg, 'error' => $msg], 413);
+            }
+
+            if (empty($_FILES['jd'])) {
+                $msg = 'Please upload one Job Description file (.pdf, .docx, or .txt).';
+                Response::json(['code' => 'MISSING_JD', 'message' => $msg, 'error' => $msg], 400);
+            }
+            $jdFile = $_FILES['jd'];
+            if (($jdFile['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_INI_SIZE || ($jdFile['error'] ?? UPLOAD_ERR_NO_FILE) === UPLOAD_ERR_FORM_SIZE) {
+                $msg = "Job Description exceeds the maximum allowed per-file limit of {$limits['max_file_size_mb']} MB.";
+                Response::json(['code' => 'FILE_TOO_LARGE', 'message' => $msg, 'error' => $msg], 413);
+            }
+            if (($jdFile['error'] ?? UPLOAD_ERR_NO_FILE) !== UPLOAD_ERR_OK) {
+                $msg = 'Please upload one valid Job Description file (.pdf, .docx, or .txt).';
+                Response::json(['code' => 'MISSING_JD', 'message' => $msg, 'error' => $msg], 400);
+            }
+
+            $jdCheck = Limitations::validateUploadedFile((string)$jdFile['name'], (string)$jdFile['tmp_name'], (int)($jdFile['size'] ?? 0), $limits);
+            if ($jdCheck !== null) {
+                Response::json(['code' => $jdCheck['code'], 'message' => $jdCheck['message'], 'error' => $jdCheck['message']], $jdCheck['status']);
+            }
+
+            [$resumeFiles, $uploadSizeErr] = normalizeUploadedFilesStrict($_FILES['resumes'] ?? null, $limits);
+            if ($uploadSizeErr !== null) {
+                Response::json(['code' => $uploadSizeErr['code'], 'message' => $uploadSizeErr['message'], 'error' => $uploadSizeErr['message']], $uploadSizeErr['status']);
+            }
+            if (empty($resumeFiles)) {
+                $msg = 'Please upload at least one candidate resume (.pdf, .docx, or .txt).';
+                Response::json(['code' => 'MISSING_RESUMES', 'message' => $msg, 'error' => $msg], 400);
+            }
+            if (count($resumeFiles) > $limits['max_screening_batch_size']) {
+                $cnt = count($resumeFiles);
+                $maxB = $limits['max_screening_batch_size'];
+                $msg = "Batch limit exceeded: received {$cnt} resumes, but the enforced maximum is {$maxB} resumes per batch (recommended {$limits['recommended_batch_min']}–{$limits['recommended_batch_max']} to avoid shared hosting timeouts). Please split into smaller batches.";
+                Response::json(['code' => 'BATCH_LIMIT_EXCEEDED', 'message' => $msg, 'error' => $msg, 'received' => $cnt, 'max' => $maxB], 422);
+            }
+
+            // Validate every resume file before incurring any LLM calls
+            $totalBytes = (int)($jdFile['size'] ?? 0);
+            foreach ($resumeFiles as $rf) {
+                $rCheck = Limitations::validateUploadedFile($rf['name'], $rf['tmp_name'], $rf['size'], $limits);
+                if ($rCheck !== null) {
+                    Response::json(['code' => $rCheck['code'], 'message' => $rCheck['message'], 'error' => $rCheck['message']], $rCheck['status']);
+                }
+                $totalBytes += $rf['size'];
+            }
+            if ($totalBytes > $limits['max_total_upload_bytes']) {
+                $totalMb = round($totalBytes / (1024 * 1024), 2);
+                $msg = "Combined upload size ({$totalMb} MB) exceeds the {$limits['max_total_upload_mb']} MB batch upload limit. Split into smaller batches.";
+                Response::json(['code' => 'FILE_TOO_LARGE', 'message' => $msg, 'error' => $msg], 413);
+            }
+
+            $provider = LlmClient::getActiveProvider($pdo);
+
+            // Save & parse JD
+            $jdExt = strtolower(pathinfo((string)$jdFile['name'], PATHINFO_EXTENSION));
+            $jdDir = Config::rootPath('storage/uploads/jds');
+            if (!is_dir($jdDir)) mkdir($jdDir, 0750, true);
+            $jdStoredName = bin2hex(random_bytes(6)) . '_' . preg_replace('/[^A-Za-z0-9._-]+/', '_', basename((string)$jdFile['name']));
+            $jdDest = $jdDir . DIRECTORY_SEPARATOR . $jdStoredName;
+            move_uploaded_file($jdFile['tmp_name'], $jdDest);
+
+            try {
+                $jdRawText = DocumentParser::extractText($jdDest, $jdExt);
+            } catch (\Throwable $e) {
+                Response::json(['code' => 'EXTRACTION_FAILED', 'message' => $e->getMessage(), 'error' => $e->getMessage()], 422);
+            }
+            $jdParsed = ScreeningService::parseJobDescription($provider, $jdRawText);
+            $jdId = ScreeningService::persistJd($pdo, (int)$user['id'], (string)$jdFile['name'], 'storage/uploads/jds/' . $jdStoredName, $jdExt, $jdRawText, $jdParsed, (string)$provider['provider_key']);
+
+            $resDir = Config::rootPath('storage/uploads/resumes');
+            if (!is_dir($resDir)) mkdir($resDir, 0750, true);
+
+            $results = [];
+            $errors = [];
+            $firstStatus = 502;
+            $firstCode = 'LLM_EVALUATION_FAILED';
+            foreach ($resumeFiles as $rf) {
+                $rExt = strtolower(pathinfo($rf['name'], PATHINFO_EXTENSION));
+                $rStored = bin2hex(random_bytes(6)) . '_' . preg_replace('/[^A-Za-z0-9._-]+/', '_', basename($rf['name']));
+                $rDest = $resDir . DIRECTORY_SEPARATOR . $rStored;
+                move_uploaded_file($rf['tmp_name'], $rDest);
+
+                try {
+                    $rRawText = DocumentParser::extractText($rDest, $rExt);
+                    $eval = ScreeningService::evaluateResume($provider, $jdParsed, $jdRawText, $rRawText);
+                    $resumeId = ScreeningService::persistResumeAndInsight($pdo, $jdId, (int)$user['id'], $rf['name'], 'storage/uploads/resumes/' . $rStored, $rExt, $rRawText, $eval, $provider);
+                    $results[] = [
+                        'resume_id' => $resumeId,
+                        'filename' => $rf['name'],
+                        'candidate_name' => $eval['candidate_name'],
+                        'candidate_email' => $eval['candidate_email'],
+                        'candidate_phone' => $eval['candidate_phone'],
+                        'candidate_experience_label' => $eval['candidate_experience_label'],
+                        'match_percentage' => $eval['match_percentage'],
+                        'overall_verdict' => $eval['overall_verdict'],
+                        'executive_summary' => $eval['executive_summary'],
+                        'perspectives' => $eval['perspectives'],
+                        'key_gaps' => $eval['key_gaps'],
+                        'bonus_skills' => $eval['bonus_skills'],
+                        'additional_skills_required' => $eval['additional_skills_required'],
+                        'gap_closing_plan' => $eval['gap_closing_plan'],
+                    ];
+                } catch (\Throwable $e) {
+                    $eCode = (int)$e->getCode();
+                    $errTag = $eCode === 429 ? 'RATE_LIMIT_EXCEEDED' : ($eCode === 504 ? 'UPSTREAM_TIMEOUT' : (str_contains(strtolower($e->getMessage()), 'extract') ? 'EXTRACTION_FAILED' : 'LLM_EVALUATION_FAILED'));
+                    if (empty($errors)) {
+                        $firstStatus = ($eCode >= 400 && $eCode < 600) ? $eCode : ($errTag === 'EXTRACTION_FAILED' ? 422 : 502);
+                        $firstCode = $errTag;
+                    }
+                    $errors[] = ['filename' => $rf['name'], 'code' => $errTag, 'error' => $e->getMessage()];
+                }
+            }
+
+            if (empty($results) && !empty($errors)) {
+                $msg = 'All resume evaluations failed: ' . $errors[0]['error'];
+                Response::json([
+                    'code' => $firstCode,
+                    'message' => $msg,
+                    'error' => $msg,
+                    'errors' => $errors,
+                ], $firstStatus);
+            }
+
+            usort($results, static fn($a, $b) => $b['match_percentage'] <=> $a['match_percentage']);
+            Response::json([
+                'ok' => true,
+                'jd_id' => $jdId,
+                'jd' => $jdParsed,
+                'provider' => [
+                    'name' => $provider['display_name'],
+                    'model' => $provider['model_name'],
+                ],
+                'results' => $results,
+                'errors' => $errors,
+            ]);
+        }
+
+        if ($method === 'GET' && $path === '/user/screenings') {
+            $stmt = $pdo->prepare("
+                SELECT r.id, r.jd_id, r.candidate_name, r.candidate_email, r.candidate_phone,
+                       r.candidate_experience_label, r.match_percentage, r.created_at,
+                       j.company_name AS jd_company_name, j.role_title AS jd_role_title,
+                       j.offered_package AS jd_offered_package, j.required_experience_label AS jd_required_experience_label,
+                       si.overall_verdict
+                FROM resumes r
+                JOIN job_descriptions j ON j.id = r.jd_id
+                LEFT JOIN screening_insights si ON si.resume_id = r.id
+                WHERE r.uploaded_by = ? OR ? = 'admin'
+                ORDER BY r.created_at DESC
+                LIMIT 50
+            ");
+            $stmt->execute([(int)$user['id'], $user['role']]);
+            Response::json(['items' => $stmt->fetchAll()]);
+        }
+
+        if ($method === 'GET' && preg_match('#^/user/screenings/(\d+)/insights$#', $path, $m)) {
+            $payload = loadFullResumeInsight($pdo, (int)$m[1]);
+            if (!$payload) {
+                Response::json(['error' => 'Insight not found.'], 404);
+            }
+            if ($user['role'] !== 'admin' && (int)$payload['resume']['uploaded_by'] !== (int)$user['id']) {
+                Response::json(['error' => 'Access denied.'], 403);
+            }
+            Response::json($payload);
+        }
+
+        // 2. Resume Edit (Batch Redaction + Visual IT Solutions Logo)
+        if ($method === 'POST' && $path === '/user/resume-edit') {
+            $limits = Limitations::get($pdo);
+            if (empty($_FILES) && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > 0) {
+                $msg = "Upload payload exceeds server limit (max {$limits['max_total_upload_mb']} MB total).";
+                Response::json(['code' => 'FILE_TOO_LARGE', 'message' => $msg, 'error' => $msg], 413);
+            }
+            [$files, $uploadSizeErr] = normalizeUploadedFilesStrict($_FILES['resumes'] ?? null, $limits);
+            if ($uploadSizeErr !== null) {
+                Response::json(['code' => $uploadSizeErr['code'], 'message' => $uploadSizeErr['message'], 'error' => $uploadSizeErr['message']], $uploadSizeErr['status']);
+            }
+            if (empty($files)) {
+                $msg = 'Please upload at least one resume file (.pdf, .docx, or .txt).';
+                Response::json(['code' => 'MISSING_RESUMES', 'message' => $msg, 'error' => $msg], 400);
+            }
+            if (count($files) > $limits['max_edit_batch_size']) {
+                $cnt = count($files);
+                $maxE = $limits['max_edit_batch_size'];
+                $msg = "Batch limit exceeded: received {$cnt} files, but the enforced maximum is {$maxE} resumes per Resume Edit batch. Please split into smaller batches.";
+                Response::json(['code' => 'BATCH_LIMIT_EXCEEDED', 'message' => $msg, 'error' => $msg, 'received' => $cnt, 'max' => $maxE], 422);
+            }
+
+            $totalBytes = 0;
+            foreach ($files as $f) {
+                $check = Limitations::validateUploadedFile($f['name'], $f['tmp_name'], $f['size'], $limits);
+                if ($check !== null) {
+                    Response::json(['code' => $check['code'], 'message' => $check['message'], 'error' => $check['message']], $check['status']);
+                }
+                $totalBytes += $f['size'];
+            }
+            if ($totalBytes > $limits['max_total_upload_bytes']) {
+                $totalMb = round($totalBytes / (1024 * 1024), 2);
+                $msg = "Combined upload size ({$totalMb} MB) exceeds the {$limits['max_total_upload_mb']} MB batch limit.";
+                Response::json(['code' => 'FILE_TOO_LARGE', 'message' => $msg, 'error' => $msg], 413);
+            }
+
+            $removePii = !empty($_POST['remove_personal_details']) && $_POST['remove_personal_details'] !== '0' && $_POST['remove_personal_details'] !== 'false';
+            $addLogo = !empty($_POST['add_company_logo']) && $_POST['add_company_logo'] !== '0' && $_POST['add_company_logo'] !== 'false';
+            if (!$removePii && !$addLogo) {
+                $msg = 'Select at least one option: Remove Personal Details and/or Add Visual IT Solutions Logo.';
+                Response::json(['code' => 'NO_OPTION_SELECTED', 'message' => $msg, 'error' => $msg], 400);
+            }
+
+            $processed = [];
+            $errors = [];
+            foreach ($files as $f) {
+                $ext = strtolower(pathinfo($f['name'], PATHINFO_EXTENSION));
+                try {
+                    $out = ResumeEditor::processFile($f['tmp_name'], $f['name'], $ext, $removePii, $addLogo);
+                    $ins = $pdo->prepare(
+                        'INSERT INTO edited_resumes (user_id, original_filename, output_filename, stored_path, output_ext, file_size_bytes, remove_personal_details, add_company_logo, detected_first_name, redaction_summary_json)
+                         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+                    );
+                    $ins->execute([
+                        (int)$user['id'],
+                        $f['name'],
+                        $out['output_filename'],
+                        $out['stored_path'],
+                        $out['output_ext'],
+                        $out['file_size_bytes'],
+                        $removePii ? 1 : 0,
+                        $addLogo ? 1 : 0,
+                        $out['detected_first_name'],
+                        json_encode($out['redaction_summary'], JSON_UNESCAPED_UNICODE),
+                    ]);
+                    $id = (int)$pdo->lastInsertId();
+                    $processed[] = [
+                        'id' => $id,
+                        'original_filename' => $f['name'],
+                        'output_filename' => $out['output_filename'],
+                        'output_ext' => $out['output_ext'],
+                        'file_size_bytes' => $out['file_size_bytes'],
+                        'remove_personal_details' => $removePii,
+                        'add_company_logo' => $addLogo,
+                        'detected_first_name' => $out['detected_first_name'],
+                        'redaction_summary' => $out['redaction_summary'],
+                    ];
+                } catch (\Throwable $e) {
+                    $errors[] = ['filename' => $f['name'], 'code' => 'EXTRACTION_FAILED', 'error' => $e->getMessage()];
+                }
+            }
+            if (empty($processed) && !empty($errors)) {
+                $msg = $errors[0]['error'];
+                Response::json(['code' => 'EXTRACTION_FAILED', 'message' => $msg, 'error' => $msg, 'errors' => $errors], 422);
+            }
+            Response::json(['ok' => true, 'items' => $processed, 'errors' => $errors]);
+        }
+
+        if ($method === 'GET' && $path === '/user/edited-resumes') {
+            $stmt = $pdo->prepare(
+                "SELECT id, original_filename, output_filename, output_ext, file_size_bytes,
+                        remove_personal_details, add_company_logo, detected_first_name, redaction_summary_json, created_at
+                 FROM edited_resumes
+                 WHERE user_id = ? OR ? = 'admin'
+                 ORDER BY created_at DESC
+                 LIMIT 100"
+            );
+            $stmt->execute([(int)$user['id'], $user['role']]);
+            $rows = array_map(static function (array $r): array {
+                $r['remove_personal_details'] = (int)$r['remove_personal_details'] === 1;
+                $r['add_company_logo'] = (int)$r['add_company_logo'] === 1;
+                $r['redaction_summary'] = json_decode((string)$r['redaction_summary_json'], true) ?: [];
+                unset($r['redaction_summary_json']);
+                return $r;
+            }, $stmt->fetchAll());
+            Response::json(['items' => $rows]);
+        }
+
+        if ($method === 'GET' && preg_match('#^/user/edited-resumes/(\d+)/download$#', $path, $m)) {
+            $stmt = $pdo->prepare('SELECT * FROM edited_resumes WHERE id = ?');
+            $stmt->execute([(int)$m[1]]);
+            $rec = $stmt->fetch();
+            if (!$rec) {
+                Response::json(['error' => 'Edited resume not found.'], 404);
+            }
+            if ($user['role'] !== 'admin' && (int)$rec['user_id'] !== (int)$user['id']) {
+                Response::json(['error' => 'Access denied.'], 403);
+            }
+            $absPath = Config::rootPath((string)$rec['stored_path']);
+            if (!is_file($absPath)) {
+                Response::json(['error' => 'Processed file is missing on server storage.'], 404);
+            }
+            $mime = match ($rec['output_ext']) {
+                'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                'pdf' => 'application/pdf',
+                default => 'text/plain; charset=utf-8',
+            };
+            header('Content-Type: ' . $mime);
+            header('Content-Disposition: attachment; filename="' . str_replace('"', '', (string)$rec['output_filename']) . '"');
+            header('Content-Length: ' . filesize($absPath));
+            header('Cache-Control: private, no-store');
+            readfile($absPath);
+            exit;
+        }
+
+        if ($method === 'DELETE' && preg_match('#^/user/edited-resumes/(\d+)$#', $path, $m)) {
+            $stmt = $pdo->prepare('SELECT * FROM edited_resumes WHERE id = ?');
+            $stmt->execute([(int)$m[1]]);
+            $rec = $stmt->fetch();
+            if ($rec && ($user['role'] === 'admin' || (int)$rec['user_id'] === (int)$user['id'])) {
+                $absPath = Config::rootPath((string)$rec['stored_path']);
+                if (is_file($absPath)) @unlink($absPath);
+                $pdo->prepare('DELETE FROM edited_resumes WHERE id = ?')->execute([(int)$rec['id']]);
+            }
+            Response::json(['ok' => true]);
+        }
+
+        Response::json(['error' => 'User endpoint not found.'], 404);
+    }
+
+    Response::json(['error' => 'API endpoint not found.'], 404);
+} catch (\Throwable $e) {
+    $code = (int)$e->getCode();
+    $status = ($code >= 400 && $code < 600) ? $code : 500;
+    $errCode = match ($status) {
+        429 => 'RATE_LIMIT_EXCEEDED',
+        504 => 'UPSTREAM_TIMEOUT',
+        422 => str_contains(strtolower($e->getMessage()), 'api key') ? 'LLM_NOT_CONFIGURED' : 'VALIDATION_ERROR',
+        413 => 'FILE_TOO_LARGE',
+        default => 'SERVER_ERROR',
+    };
+    Response::json(['code' => $errCode, 'message' => $e->getMessage(), 'error' => $e->getMessage()], $status);
+}
+
+function normalizeUploadedFilesStrict(?array $field, array $limits): array
+{
+    if (!$field || !isset($field['name'])) {
+        return [[], null];
+    }
+    $list = [];
+    if (is_array($field['name'])) {
+        $count = count($field['name']);
+        for ($i = 0; $i < $count; $i++) {
+            $err = (int)($field['error'][$i] ?? UPLOAD_ERR_NO_FILE);
+            if ($err === UPLOAD_ERR_INI_SIZE || $err === UPLOAD_ERR_FORM_SIZE) {
+                $fname = (string)$field['name'][$i];
+                return [[], [
+                    'status' => 413,
+                    'code' => 'FILE_TOO_LARGE',
+                    'message' => "File \"{$fname}\" exceeds the maximum allowed per-file size of {$limits['max_file_size_mb']} MB.",
+                ]];
+            }
+            if ($err === UPLOAD_ERR_OK) {
+                $list[] = [
+                    'name' => (string)$field['name'][$i],
+                    'tmp_name' => (string)$field['tmp_name'][$i],
+                    'size' => (int)($field['size'][$i] ?? 0),
+                ];
+            }
+        }
+    } else {
+        $err = (int)($field['error'] ?? UPLOAD_ERR_NO_FILE);
+        if ($err === UPLOAD_ERR_INI_SIZE || $err === UPLOAD_ERR_FORM_SIZE) {
+            $fname = (string)$field['name'];
+            return [[], [
+                'status' => 413,
+                'code' => 'FILE_TOO_LARGE',
+                'message' => "File \"{$fname}\" exceeds the maximum allowed per-file size of {$limits['max_file_size_mb']} MB.",
+            ]];
+        }
+        if ($err === UPLOAD_ERR_OK) {
+            $list[] = [
+                'name' => (string)$field['name'],
+                'tmp_name' => (string)$field['tmp_name'],
+                'size' => (int)($field['size'] ?? 0),
+            ];
+        }
+    }
+    return [$list, null];
+}
+
+function loadFullResumeInsight(\PDO $pdo, int $resumeId): ?array
+{
+    $stmt = $pdo->prepare("
+        SELECT r.*, j.company_name AS jd_company_name, j.role_title AS jd_role_title,
+               j.top_skills_json AS jd_top_skills_json, j.required_experience_years AS jd_required_experience_years,
+               j.required_experience_label AS jd_required_experience_label, j.offered_package AS jd_offered_package,
+               j.location AS jd_location, j.domain_context AS jd_domain_context,
+               si.overall_verdict, si.executive_summary, si.perspectives_json, si.key_gaps_json,
+               si.bonus_skills_json, si.additional_skills_required_json, si.gap_closing_plan_json,
+               si.llm_provider_key, si.llm_model_name, si.created_at AS insight_created_at
+        FROM resumes r
+        JOIN job_descriptions j ON j.id = r.jd_id
+        LEFT JOIN screening_insights si ON si.resume_id = r.id
+        WHERE r.id = ?
+        LIMIT 1
+    ");
+    $stmt->execute([$resumeId]);
+    $row = $stmt->fetch();
+    if (!$row) {
+        return null;
+    }
+
+    return [
+        'resume' => [
+            'id' => (int)$row['id'],
+            'jd_id' => (int)$row['jd_id'],
+            'uploaded_by' => $row['uploaded_by'] !== null ? (int)$row['uploaded_by'] : null,
+            'original_filename' => $row['original_filename'],
+            'candidate_name' => $row['candidate_name'],
+            'candidate_email' => $row['candidate_email'],
+            'candidate_phone' => $row['candidate_phone'],
+            'candidate_linkedin' => $row['candidate_linkedin'],
+            'candidate_experience_years' => $row['candidate_experience_years'],
+            'candidate_experience_label' => $row['candidate_experience_label'],
+            'current_role' => $row['current_role'],
+            'match_percentage' => (float)$row['match_percentage'],
+            'created_at' => $row['created_at'],
+        ],
+        'jd' => [
+            'id' => (int)$row['jd_id'],
+            'company_name' => $row['jd_company_name'],
+            'role_title' => $row['jd_role_title'],
+            'top_skills' => json_decode((string)$row['jd_top_skills_json'], true) ?: [],
+            'required_experience_years' => $row['jd_required_experience_years'],
+            'required_experience_label' => $row['jd_required_experience_label'],
+            'offered_package' => $row['jd_offered_package'],
+            'location' => $row['jd_location'],
+            'domain_context' => $row['jd_domain_context'],
+        ],
+        'insights' => [
+            'match_percentage' => (float)$row['match_percentage'],
+            'overall_verdict' => $row['overall_verdict'] ?? '',
+            'executive_summary' => $row['executive_summary'] ?? '',
+            'perspectives' => json_decode((string)($row['perspectives_json'] ?? '{}'), true) ?: [],
+            'key_gaps' => json_decode((string)($row['key_gaps_json'] ?? '[]'), true) ?: [],
+            'bonus_skills' => json_decode((string)($row['bonus_skills_json'] ?? '[]'), true) ?: [],
+            'additional_skills_required' => json_decode((string)($row['additional_skills_required_json'] ?? '[]'), true) ?: [],
+            'gap_closing_plan' => json_decode((string)($row['gap_closing_plan_json'] ?? '[]'), true) ?: [],
+            'llm_provider_key' => $row['llm_provider_key'] ?? '',
+            'llm_model_name' => $row['llm_model_name'] ?? '',
+            'created_at' => $row['insight_created_at'] ?? $row['created_at'],
+        ],
+    ];
+}

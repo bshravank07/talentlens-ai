@@ -1,0 +1,279 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Tenders · GovTender AI — AP &amp; Telangana Tender Radar | refrly.com</title>
+  <meta name="description" content="AI-powered Government Tender Aggregator for Andhra Pradesh and Telangana eProcurement portals covering Manpower, IT Services, Software Development, and ERP/Cloud on refrly.com." />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- refrly.com Navigation Continuity Bar -->
+    <header class="refrly-nav" aria-label="refrly.com navigation">
+      <div class="refrly-nav-inner">
+        <a href="/#/" class="refrly-brand">
+          <span class="refrly-brand-icon" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2">
+              <path stroke-linecap="round" stroke-linejoin="round" d="M4 6l6.5 13h3L20 6" />
+              <circle cx="18" cy="18" r="2.5" fill="#38BDF8" stroke="none" />
+            </svg>
+          </span>
+          <span class="refrly-brand-text">
+            <span class="refrly-brand-row">
+              <span class="refrly-brand-name">TalentLens <span>AI</span></span>
+              <span class="refrly-domain-pill">refrly.com</span>
+            </span>
+            <span class="refrly-brand-sub">Visual IT Solutions Pvt Ltd</span>
+          </span>
+        </a>
+
+        <nav class="refrly-links" aria-label="Primary navigation">
+          <a href="/#/" class="refrly-link">Home</a>
+          <a href="/tenders" class="refrly-link refrly-link-active" aria-current="page">Tenders</a>
+          <a href="/#/user-login" class="refrly-link">User Login</a>
+          <a href="/#/admin-login" class="refrly-link">Admin Login</a>
+        </nav>
+      </div>
+    </header>
+
+    <!-- GovTender AI Top Header -->
+    <header class="topbar">
+      <div class="topbar-inner">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">GT</div>
+          <div>
+            <h1 class="brand-title">GovTender AI</h1>
+            <p class="brand-subtitle">AP &amp; Telangana eProcurement Radar · Manpower, IT Services, Software &amp; ERP/Cloud</p>
+          </div>
+        </div>
+        <div class="topbar-actions">
+          <button id="btnCrawlLogs" class="btn btn-secondary" type="button" title="View scheduled and manual crawl history">
+            <span class="btn-icon" aria-hidden="true">&#9776;</span>
+            <span>Crawl Logs</span>
+          </button>
+          <button id="btnExportCsv" class="btn btn-secondary" type="button" title="Export filtered tenders as CSV">
+            <span class="btn-icon" aria-hidden="true">&#8681;</span>
+            <span>Export CSV</span>
+          </button>
+          <button id="btnSyncNow" class="btn btn-primary" type="button" title="Run live crawl across all 4 portals now">
+            <span id="syncSpinner" class="spinner hidden" aria-hidden="true"></span>
+            <span id="syncLabel">Sync Now</span>
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="main-content">
+      <!-- Sample Data Notice (shown only when sample data is present) -->
+      <section id="sampleBanner" class="banner banner-amber hidden" role="status">
+        <div class="banner-body">
+          <strong>Sample Preview Data Active:</strong>
+          <span id="sampleBannerText">
+            Records flagged as <code>SAMPLE</code> are pre-seeded so you can verify search, filters, pagination, and detail views immediately. They are automatically replaced once a live crawl ingests portal tenders.
+          </span>
+        </div>
+        <button id="btnDismissSampleBanner" class="btn-ghost-sm" type="button" aria-label="Dismiss notice">Dismiss</button>
+      </section>
+
+      <!-- Live Sync Toast / Alert -->
+      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+      <!-- KPI Strip -->
+      <section class="kpi-grid" aria-label="Key metrics">
+        <article class="kpi-card">
+          <div class="kpi-label">Matching Tenders</div>
+          <div class="kpi-value" id="kpiTotal">—</div>
+          <div class="kpi-meta" id="kpiTotalMeta">Loading records...</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-label">New in Last 24h</div>
+          <div class="kpi-value kpi-accent" id="kpiNew24h">—</div>
+          <div class="kpi-meta" id="kpiAiMode">AI Extractor: Checking...</div>
+        </article>
+        <article class="kpi-card kpi-clickable" id="kpiLastCrawlCard" tabindex="0" role="button" title="Click to view crawl run logs">
+          <div class="kpi-label">Last Crawl Run</div>
+          <div class="kpi-value kpi-sm" id="kpiLastCrawl">Never</div>
+          <div class="kpi-meta" id="kpiLastCrawlMeta">Click to view run history</div>
+        </article>
+        <article class="kpi-card">
+          <div class="kpi-label">Next Scheduled Run</div>
+          <div class="kpi-value kpi-sm" id="kpiNextRun">—</div>
+          <div class="kpi-meta" id="kpiScheduleSlots">Daily at 10:00 · 14:00 · 18:00 IST</div>
+        </article>
+      </section>
+
+      <!-- Filter & Search Controls -->
+      <section class="panel controls-panel" aria-label="Search and filters">
+        <div class="controls-row">
+          <div class="search-box">
+            <span class="search-icon" aria-hidden="true">&#128269;</span>
+            <input
+              id="filterSearch"
+              type="search"
+              placeholder="Search tender ID, department, keywords, tags (e.g. SAP, manpower, cloud)..."
+              autocomplete="off"
+            />
+          </div>
+
+          <select id="filterPortal" aria-label="Filter by source portal">
+            <option value="all">All Portals (4)</option>
+            <option value="tender.apeprocurement.gov.in">AP eProcurement</option>
+            <option value="etender.apgenco.gov.in">APGENCO eTender</option>
+            <option value="tender.telangana.gov.in">Telangana Tender</option>
+            <option value="eprocurement.telangana.gov.in">Telangana eProc</option>
+          </select>
+
+          <select id="filterCategory" aria-label="Filter by category">
+            <option value="all">All Categories</option>
+            <option value="Manpower">Manpower</option>
+            <option value="IT Services">IT Services</option>
+            <option value="Software Development">Software Development</option>
+            <option value="Staff Augmentation">Staff Augmentation</option>
+            <option value="Facility Management">Facility Management</option>
+            <option value="ERP / Cloud / Networking">ERP / Cloud / Networking</option>
+          </select>
+
+          <select id="filterStatus" aria-label="Filter by status">
+            <option value="all">All Statuses</option>
+            <option value="open">Open</option>
+            <option value="closing_soon">Closing Soon (&le;5d)</option>
+            <option value="closed">Closed</option>
+          </select>
+
+          <select id="filterSort" aria-label="Sort order">
+            <option value="latest">Sort: Latest First</option>
+            <option value="closing_asc">Closing Soonest</option>
+            <option value="value_desc">Highest Value</option>
+            <option value="value_asc">Lowest Value</option>
+            <option value="date_asc">Oldest First</option>
+          </select>
+
+          <button id="btnToggleAdvanced" class="btn btn-secondary" type="button" aria-expanded="false">
+            Filters
+          </button>
+
+          <div class="dropdown-wrap">
+            <button id="btnColumnsMenu" class="btn btn-secondary" type="button" aria-expanded="false">
+              Columns
+            </button>
+            <div id="columnsPopover" class="popover hidden" role="menu">
+              <div class="popover-title">Extra Table Columns</div>
+              <label class="checkbox-item"><input type="checkbox" data-col="location" /> Location</label>
+              <label class="checkbox-item"><input type="checkbox" data-col="emd_amount" /> EMD Amount</label>
+              <label class="checkbox-item"><input type="checkbox" data-col="document_fee" /> Document Fee</label>
+              <label class="checkbox-item"><input type="checkbox" data-col="status" checked /> Status</label>
+              <label class="checkbox-item"><input type="checkbox" data-col="tender_type" /> Tender Type</label>
+              <label class="checkbox-item"><input type="checkbox" data-col="reference_no" /> Reference No</label>
+            </div>
+          </div>
+        </div>
+
+        <!-- Collapsible Secondary Filter Row -->
+        <div id="advancedFilters" class="advanced-row hidden">
+          <div class="field-group">
+            <label for="filterDateFrom">Published From</label>
+            <input id="filterDateFrom" type="date" />
+          </div>
+          <div class="field-group">
+            <label for="filterDateTo">Published To</label>
+            <input id="filterDateTo" type="date" />
+          </div>
+          <div class="field-group">
+            <label for="filterMinValue">Min Value (₹ INR)</label>
+            <input id="filterMinValue" type="number" min="0" step="100000" placeholder="e.g. 1000000" />
+          </div>
+          <div class="field-group">
+            <label for="filterMaxValue">Max Value (₹ INR)</label>
+            <input id="filterMaxValue" type="number" min="0" step="100000" placeholder="e.g. 100000000" />
+          </div>
+          <div class="field-actions" style="grid-column: span 2;">
+            <button id="btnResetFilters" class="btn btn-secondary" type="button">Reset All</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Tenders Table -->
+      <section class="panel table-panel" aria-label="Tenders table">
+        <div class="table-scroll">
+          <table class="tender-table" id="tenderTable">
+            <thead>
+              <tr id="tableHeadRow"></tr>
+            </thead>
+            <tbody id="tableBody">
+              <tr>
+                <td colspan="9" class="empty-cell">Loading government tenders...</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <!-- Pagination Footer -->
+        <footer class="pagination-bar">
+          <div class="pagination-info" id="paginationInfo">Showing 0 of 0 tenders</div>
+          <div class="pagination-controls">
+            <label class="page-size-wrap">
+              <span>Rows:</span>
+              <select id="pageSizeSelect" aria-label="Rows per page">
+                <option value="10">10</option>
+                <option value="25" selected>25</option>
+                <option value="50">50</option>
+                <option value="100">100</option>
+              </select>
+            </label>
+            <div class="page-buttons" id="pageButtons"></div>
+          </div>
+        </footer>
+      </section>
+    </main>
+  </div>
+
+  <!-- Slide-over Tender Detail Drawer -->
+  <div id="drawerBackdrop" class="backdrop hidden" aria-hidden="true"></div>
+  <aside id="detailDrawer" class="drawer hidden" role="dialog" aria-modal="true" aria-labelledby="drawerTitle">
+    <div class="drawer-header">
+      <div class="drawer-header-meta">
+        <div class="drawer-badges" id="drawerBadges"></div>
+        <h2 class="drawer-title" id="drawerTitle">Tender Details</h2>
+      </div>
+      <button id="btnCloseDrawer" class="icon-close" type="button" aria-label="Close detail drawer">&times;</button>
+    </div>
+    <div class="drawer-body" id="drawerBody"></div>
+  </aside>
+
+  <!-- Crawl Runs History Modal -->
+  <div id="modalBackdrop" class="backdrop hidden" aria-hidden="true"></div>
+  <section id="crawlModal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="crawlModalTitle">
+    <div class="modal-header">
+      <div>
+        <h2 id="crawlModalTitle">Crawl Runs History</h2>
+        <p class="modal-subtitle">Scheduled runs (10:00, 14:00, 18:00 IST) &amp; manual sync diagnostics</p>
+      </div>
+      <button id="btnCloseModal" class="icon-close" type="button" aria-label="Close crawl history modal">&times;</button>
+    </div>
+    <div class="modal-body" id="crawlModalBody">Loading crawl history...</div>
+  </section>
+
+  <!-- Sync Token Modal (shown only when SYNC_API_TOKEN is configured) -->
+  <section id="tokenModal" class="modal modal-sm hidden" role="dialog" aria-modal="true" aria-labelledby="tokenModalTitle">
+    <div class="modal-header">
+      <div>
+        <h2 id="tokenModalTitle">Sync Authorization Required</h2>
+        <p class="modal-subtitle">This server requires a sync token to trigger manual crawls.</p>
+      </div>
+      <button id="btnCloseTokenModal" class="icon-close" type="button" aria-label="Close">&times;</button>
+    </div>
+    <form id="tokenForm" class="modal-body">
+      <label class="field-label" for="syncTokenInput">Sync API Token (<code>x-sync-token</code>)</label>
+      <input id="syncTokenInput" type="password" placeholder="Enter SYNC_API_TOKEN..." required />
+      <div class="modal-footer-actions">
+        <button id="btnCancelToken" class="btn btn-secondary" type="button">Cancel</button>
+        <button class="btn btn-primary" type="submit">Start Live Sync</button>
+      </div>
+    </form>
+  </section>
+
+  <script src="config.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
