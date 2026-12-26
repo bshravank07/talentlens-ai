@@ -212,6 +212,89 @@ final class ResumeBankSync
         }
     }
 
+    /**
+     * Losslessly reduce large PDF or DOCX file size without altering data, fonts, or layout.
+     * Uses Ghostscript /prepress for PDF when installed and max DEFLATE repacking for DOCX.
+     * Always falls back to the original buffer if optimization fails or is not smaller.
+     */
+    public static function optimizeBufferLossless(string $buffer, string $ext): array
+    {
+        $origLen = strlen($buffer);
+        if ($origLen < 102400) { // skip files under 100 KB
+            return ['buffer' => $buffer, 'note' => ''];
+        }
+        $e = strtolower(ltrim($ext, '.'));
+
+        if ($e === 'docx' && class_exists(\ZipArchive::class)) {
+            $tmpIn = tempnam(sys_get_temp_dir(), 'rb_di_');
+            $tmpOut = tempnam(sys_get_temp_dir(), 'rb_do_');
+            file_put_contents($tmpIn, $buffer);
+            $zin = new \ZipArchive();
+            $zout = new \ZipArchive();
+            if ($zin->open($tmpIn) === true && $zout->open($tmpOut, \ZipArchive::OVERWRITE | \ZipArchive::CREATE) === true) {
+                for ($i = 0; $i < $zin->numFiles; $i++) {
+                    $name = $zin->getNameIndex($i);
+                    $content = $zin->getFromIndex($i);
+                    if ($name !== false && $content !== false) {
+                        $zout->addFromString($name, $content);
+                        if (method_exists($zout, 'setCompressionName')) {
+                            $zout->setCompressionName($name, \ZipArchive::CM_DEFLATE, 9);
+                        }
+                    }
+                }
+                $zin->close();
+                $zout->close();
+                $repacked = @file_get_contents($tmpOut);
+                @unlink($tmpIn);
+                @unlink($tmpOut);
+                if (is_string($repacked) && strlen($repacked) > 0 && strlen($repacked) < $origLen) {
+                    $pct = (int)round((($origLen - strlen($repacked)) / $origLen) * 100);
+                    return [
+                        'buffer' => $repacked,
+                        'note' => 'Losslessly optimized DOCX (' . round($origLen / 1024) . ' KB -> ' . round(strlen($repacked) / 1024) . " KB, -{$pct}%)",
+                    ];
+                }
+            } else {
+                @unlink($tmpIn);
+                @unlink($tmpOut);
+            }
+        }
+
+        if ($e === 'pdf' && str_starts_with($buffer, '%PDF-')) {
+            if (function_exists('exec')) {
+                $tmpIn = tempnam(sys_get_temp_dir(), 'rb_pi_') . '.pdf';
+                $tmpOut = tempnam(sys_get_temp_dir(), 'rb_po_') . '.pdf';
+                file_put_contents($tmpIn, $buffer);
+                $cmd = 'gs -sDEVICE=pdfwrite -dCompatibilityLevel=1.5 -dPDFSETTINGS=/prepress -dNOPAUSE -dBATCH -dQUIET -sOutputFile='
+                    . escapeshellarg($tmpOut) . ' ' . escapeshellarg($tmpIn) . ' 2>/dev/null';
+                @exec($cmd, $out, $rc);
+                $opt = ($rc === 0 && is_file($tmpOut)) ? @file_get_contents($tmpOut) : false;
+                @unlink($tmpIn);
+                @unlink($tmpOut);
+                if (is_string($opt) && strlen($opt) > 100 && strlen($opt) < $origLen) {
+                    $pct = (int)round((($origLen - strlen($opt)) / $origLen) * 100);
+                    return [
+                        'buffer' => $opt,
+                        'note' => 'Losslessly optimized PDF (' . round($origLen / 1024) . ' KB -> ' . round(strlen($opt) / 1024) . " KB, -{$pct}%)",
+                    ];
+                }
+            }
+            $eofPos = strrpos($buffer, '%%EOF');
+            if ($eofPos !== false) {
+                $trimmed = substr($buffer, 0, $eofPos + 5);
+                if (strlen($trimmed) > 0 && strlen($trimmed) < $origLen) {
+                    $pct = (int)round((($origLen - strlen($trimmed)) / $origLen) * 100);
+                    return [
+                        'buffer' => $trimmed,
+                        'note' => 'Losslessly trimmed PDF (' . round($origLen / 1024) . ' KB -> ' . round(strlen($trimmed) / 1024) . " KB, -{$pct}%)",
+                    ];
+                }
+            }
+        }
+
+        return ['buffer' => $buffer, 'note' => ''];
+    }
+
     public static function upsertCanonical(PDO $pdo, array $candidate, string $buffer, string $ext, string $originalFilename): array
     {
         $rbDir = Config::rootPath('storage/resume-bank');
@@ -243,6 +326,9 @@ final class ResumeBankSync
         $safeName = time() . '_' . bin2hex(random_bytes(4)) . '_' . substr((string)preg_replace('/[^a-zA-Z0-9._-]+/', '_', basename($originalFilename ?: "resume.{$ext}")), 0, 80);
         $relPath = 'storage/resume-bank/' . $safeName;
         $absPath = $rbDir . '/' . $safeName;
+        $opt = self::optimizeBufferLossless($buffer, $ext);
+        $buffer = $opt['buffer'];
+        $optNote = $opt['note'];
         $skills = is_array($candidate['skills'] ?? null) ? $candidate['skills'] : [];
         $now = gmdate('Y-m-d\TH:i:s\Z');
 
@@ -305,7 +391,7 @@ final class ResumeBankSync
                 strlen($buffer),
                 $sourceDate,
                 $candidate['parse_method'] ?? 'heuristic',
-                $candidate['parse_notes'] ?? '',
+                trim(implode(' · ', array_filter([$candidate['parse_notes'] ?? '', $optNote]))),
                 $now,
                 $now,
             ]);

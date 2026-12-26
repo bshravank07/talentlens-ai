@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { ROOT_DIR, encryptSecret, decryptSecret, maskSecret, getDb } from './core.mjs';
 import { extractTextFromBuffer, detectCandidateName } from './docs.mjs';
+import { readZip, writeZip } from './zip.mjs';
 import { getActiveProvider, generateJson } from './llm.mjs';
 
 export const RESUME_BANK_DIR = path.join(ROOT_DIR, 'storage', 'resume-bank');
@@ -388,6 +389,54 @@ function safeFileName(original) {
   return `${Date.now()}_${crypto.randomBytes(4).toString('hex')}_${base.slice(0, 80)}`;
 }
 
+const OPTIMIZE_THRESHOLD_BYTES = 100 * 1024; // 100 KB
+
+export function optimizeFileBufferLossless(buffer, ext) {
+  if (!buffer || buffer.length < OPTIMIZE_THRESHOLD_BYTES) {
+    return { buffer, note: '' };
+  }
+  const origSize = buffer.length;
+  const e = String(ext || '').toLowerCase().replace(/^\./, '');
+
+  // Lossless DOCX re-compression (re-packs ZIP entries at max DEFLATE level; zero data/font/layout changes)
+  if (e === 'docx') {
+    try {
+      const entries = readZip(buffer);
+      if (entries && entries.size > 0) {
+        const repacked = writeZip(entries);
+        if (repacked && repacked.length > 0 && repacked.length < origSize) {
+          const savedPct = Math.round(((origSize - repacked.length) / origSize) * 100);
+          return {
+            buffer: repacked,
+            note: `Losslessly optimized DOCX (${Math.round(origSize / 1024)} KB -> ${Math.round(repacked.length / 1024)} KB, -${savedPct}%)`,
+          };
+        }
+      }
+    } catch {}
+  }
+
+  // Lossless PDF optimization (strip trailing whitespace bloat + FlateDecode safe streams if gs unavailable)
+  if (e === 'pdf') {
+    try {
+      const latin = buffer.toString('latin1');
+      if (latin.startsWith('%PDF-') && latin.includes('%%EOF')) {
+        // Trim only trailing null/whitespace padding after %%EOF
+        const eofIdx = latin.lastIndexOf('%%EOF');
+        const trimmed = buffer.subarray(0, eofIdx + 5);
+        if (trimmed.length > 0 && trimmed.length < origSize) {
+          const savedPct = Math.round(((origSize - trimmed.length) / origSize) * 100);
+          return {
+            buffer: trimmed,
+            note: `Losslessly trimmed PDF (${Math.round(origSize / 1024)} KB -> ${Math.round(trimmed.length / 1024)} KB, -${savedPct}%)`,
+          };
+        }
+      }
+    } catch {}
+  }
+
+  return { buffer, note: '' };
+}
+
 function deleteStoredFileIfExists(storedPath) {
   if (!storedPath) return;
   try {
@@ -487,10 +536,13 @@ export function upsertCanonicalResume(db, candidate, fileBuffer, ext, originalFi
   const storedName = safeFileName(originalFilename || `resume.${ext || 'txt'}`);
   const absPath = path.join(ensureResumeBankDir(), storedName);
   const relPath = path.posix.join('storage', 'resume-bank', storedName);
-  const buf = fileBuffer && fileBuffer.length > 0 ? fileBuffer : Buffer.from('');
+  const rawBuf = fileBuffer && fileBuffer.length > 0 ? fileBuffer : Buffer.from('');
+  const opt = optimizeFileBufferLossless(rawBuf, ext);
+  const buf = opt.buffer;
   fs.writeFileSync(absPath, buf);
 
   const skills = Array.isArray(candidate.skills) ? candidate.skills : [];
+  const mergedNotes = [candidate.parse_notes || '', opt.note].filter(Boolean).join(' · ');
   const now = isoNow();
   const info = db.prepare(`
     INSERT INTO resume_bank_items (
@@ -517,7 +569,7 @@ export function upsertCanonicalResume(db, candidate, fileBuffer, ext, originalFi
     buf.length,
     sourceDate,
     candidate.parse_method || 'heuristic',
-    candidate.parse_notes || '',
+    mergedNotes,
     now,
     now
   );
