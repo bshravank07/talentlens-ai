@@ -22,7 +22,13 @@ export function renderResumeBankView(container) {
     credsOpen: false,
     workerState: null,
   };
-  let countdownTimer = null;
+  let savedMaxBatches = '10';
+  try { savedMaxBatches = localStorage.getItem('talentlens_rb_max_batches') || '10'; } catch {}
+  let autoChainActive = false;
+  let autoChainTimer = null;
+  let batchesCompleted = 0;
+  let maxBatchesTarget = savedMaxBatches === 'unlimited' ? 0 : (Number(savedMaxBatches) || 10);
+  let waitingNextBatchMsg = '';
   let pollTimer = null;
   let searchTimer = null;
   let lastSeenActiveCount = -1;
@@ -49,6 +55,15 @@ export function renderResumeBankView(container) {
           <button type="button" id="rb-btn-pause" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50 transition">
             Pause
           </button>
+          <select id="rb-max-batches" title="Auto-stop after this many batches" aria-label="Max batches per sync" class="px-2.5 py-2 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-700">
+            <option value="1" ${savedMaxBatches === '1' ? 'selected' : ''}>1 batch</option>
+            <option value="5" ${savedMaxBatches === '5' ? 'selected' : ''}>5 batches</option>
+            <option value="10" ${savedMaxBatches === '10' ? 'selected' : ''}>10 batches</option>
+            <option value="20" ${savedMaxBatches === '20' ? 'selected' : ''}>20 batches</option>
+            <option value="50" ${savedMaxBatches === '50' ? 'selected' : ''}>50 batches</option>
+            <option value="100" ${savedMaxBatches === '100' ? 'selected' : ''}>100 batches</option>
+            <option value="unlimited" ${savedMaxBatches === 'unlimited' ? 'selected' : ''}>Unlimited</option>
+          </select>
           <button type="button" id="rb-btn-sync" class="px-4 py-2 rounded-xl bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700 shadow-sm transition">
             Sync Now
           </button>
@@ -219,6 +234,15 @@ export function renderResumeBankView(container) {
   const credsForm = container.querySelector('#rb-creds-form');
   const pauseBtn = container.querySelector('#rb-btn-pause');
   const syncBtn = container.querySelector('#rb-btn-sync');
+  const maxBatchesSel = container.querySelector('#rb-max-batches');
+  maxBatchesSel.addEventListener('change', () => {
+    savedMaxBatches = maxBatchesSel.value;
+    maxBatchesTarget = savedMaxBatches === 'unlimited' ? 0 : (Number(savedMaxBatches) || 10);
+    try { localStorage.setItem('talentlens_rb_max_batches', savedMaxBatches); } catch {}
+    pushLiveLog(`Max batches set to: ${maxBatchesTarget === 0 ? 'Unlimited' : maxBatchesTarget}`, 'info');
+    if (state.workerState) renderStatusBanner(state.workerState);
+  });
+  let countdownTimer = null;
   const headEl = container.querySelector('#rb-table-head');
   const bodyEl = container.querySelector('#rb-table-body');
   const pagEl = container.querySelector('#rb-pagination');
@@ -275,12 +299,21 @@ export function renderResumeBankView(container) {
 
     const draw = () => {
       const latestJob = (ws.recent_jobs || [])[0] || null;
-      const isRunning = ws.worker_status === 'running';
+      const isRunning = autoChainActive || ws.worker_status === 'running';
       const batchTotal = Math.max(1, Number(latestJob?.batch_size_used || ws.current_batch_size || 10));
       const scannedCount = Number(latestJob?.items_scanned || 0);
-      const pct = isRunning
-        ? Math.max(8, Math.min(95, Math.round((scannedCount / batchTotal) * 100)))
-        : (latestJob?.status === 'completed' ? 100 : (ws.in_cooldown ? 100 : 0));
+      const targetLabel = maxBatchesTarget > 0 ? `${batchesCompleted} / ${maxBatchesTarget}` : `${batchesCompleted} / ∞`;
+      let pct = 0;
+      if (ws.in_cooldown) {
+        pct = 100;
+      } else if (autoChainActive && maxBatchesTarget > 0) {
+        const withinBatch = ws.worker_status === 'running' ? Math.min(0.95, scannedCount / batchTotal) : 0;
+        pct = Math.max(4, Math.min(100, Math.round(((batchesCompleted + withinBatch) / maxBatchesTarget) * 100)));
+      } else if (isRunning) {
+        pct = Math.max(10, Math.min(95, Math.round((scannedCount / batchTotal) * 100)));
+      } else if (latestJob?.status === 'completed') {
+        pct = 100;
+      }
       const barColor = ws.in_cooldown
         ? 'bg-rose-500'
         : (isRunning ? 'bg-blue-600 animate-pulse' : (ws.is_paused ? 'bg-amber-500' : (latestJob?.status === 'completed' ? 'bg-emerald-500' : 'bg-slate-300')));
@@ -290,6 +323,10 @@ export function renderResumeBankView(container) {
         liveMessage = `Paused in 4-hour cooldown after error. Next attempt after countdown hits 00:00:00.`;
       } else if (ws.is_paused) {
         liveMessage = 'Worker is paused by user. Click Resume to continue background ingestion.';
+      } else if (autoChainActive && waitingNextBatchMsg) {
+        liveMessage = waitingNextBatchMsg;
+      } else if (autoChainActive) {
+        liveMessage = `Auto-sync batch ${targetLabel}: ${latestJob?.log_summary || 'Processing batch...'}`;
       } else if (isRunning) {
         liveMessage = latestJob?.log_summary || 'Background worker is actively connecting to Gmail and processing resumes...';
       } else if (latestJob) {
@@ -305,10 +342,11 @@ export function renderResumeBankView(container) {
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
             <span class="px-2.5 py-0.5 rounded-full border font-bold uppercase text-[10px] tracking-wider ${badgeCls}">
-              ${isRunning ? '<span class="inline-block w-1.5 h-1.5 rounded-full bg-blue-600 animate-ping mr-1.5"></span>' : ''}Worker: ${esc(ws.worker_status)}
+              ${isRunning ? '<span class="inline-block w-1.5 h-1.5 rounded-full bg-blue-600 animate-ping mr-1.5"></span>' : ''}Worker: ${esc(autoChainActive ? `running (${targetLabel})` : ws.worker_status)}
             </span>
             <span><strong>Active Resumes:</strong> ${esc(ws.stats?.active_resumes ?? 0)}</span>
-            <span><strong>Batch Limit:</strong> <span class="font-mono font-bold">${esc(ws.current_batch_size)}</span> / ${esc(ws.initial_batch_size)} <span class="text-slate-400">(floor ${esc(ws.min_batch_size)})</span></span>
+            <span><strong>Batches Done:</strong> <span class="font-mono font-bold">${esc(targetLabel)}</span></span>
+            <span><strong>Batch Size:</strong> <span class="font-mono font-bold">${esc(ws.current_batch_size)}</span> / ${esc(ws.initial_batch_size)} <span class="text-slate-400">(floor ${esc(ws.min_batch_size)})</span></span>
             <span><strong>Last Sync:</strong> ${ws.last_sync_at ? esc(formatDateTime(ws.last_sync_at)) : 'Never'}</span>
             <span><strong>Gmail:</strong> ${ws.gmail_username ? esc(ws.gmail_username) : '<span class="text-amber-700">Not configured</span>'}</span>
           </div>
@@ -579,40 +617,63 @@ export function renderResumeBankView(container) {
     } catch (err) { showToast(err.message, 'error'); }
   });
 
-  let autoChainActive = false;
-  let autoChainTimer = null;
-
   async function runAutoChainedBatch() {
     if (!autoChainActive || !document.body.contains(statusEl)) {
       autoChainActive = false;
+      waitingNextBatchMsg = '';
       syncBtn.textContent = 'Sync Now';
       return;
     }
     if (state.workerState?.is_paused || state.workerState?.in_cooldown) {
       autoChainActive = false;
+      waitingNextBatchMsg = '';
       syncBtn.textContent = 'Sync Now';
       return;
     }
+    waitingNextBatchMsg = '';
     syncBtn.textContent = 'Stop Auto-Sync';
+    if (state.workerState) renderStatusBanner(state.workerState);
     try {
       const r = await apiRequest('/user/resume-bank/sync', { method: 'POST', body: {} });
-      pushLiveLog(r.summary || r.message || 'Batch completed.', r.ok === false ? 'error' : 'success');
-      loadState(true);
+      batchesCompleted += 1;
+      pushLiveLog(`Batch ${batchesCompleted}${maxBatchesTarget > 0 ? '/' + maxBatchesTarget : ''}: ${r.summary || r.message || 'Completed.'}`, r.ok === false ? 'error' : 'success');
+      if (r.state) {
+        state.workerState = r.state;
+        renderStatusBanner(r.state);
+      } else {
+        loadState(true);
+      }
       loadResumes();
+
+      if (maxBatchesTarget > 0 && batchesCompleted >= maxBatchesTarget) {
+        autoChainActive = false;
+        waitingNextBatchMsg = '';
+        syncBtn.textContent = 'Sync Now';
+        pushLiveLog(`Reached max batch limit (${batchesCompleted}/${maxBatchesTarget}). Auto-sync stopped.`, 'success');
+        showToast(`Stopped after ${batchesCompleted} batch(es).`, 'success');
+        if (state.workerState) renderStatusBanner(state.workerState);
+        return;
+      }
+
       if (r.has_more && autoChainActive && !r.state?.is_paused && !r.state?.in_cooldown) {
         const delayMs = Math.max(2000, Number(r.state?.inter_batch_delay_ms || state.workerState?.inter_batch_delay_ms || 5000));
-        pushLiveLog(`Waiting ${Math.round(delayMs / 1000)}s before next batch (${r.remaining} remaining)...`, 'info');
+        waitingNextBatchMsg = `Completed batch ${batchesCompleted}${maxBatchesTarget > 0 ? '/' + maxBatchesTarget : ''}. Waiting ${Math.round(delayMs / 1000)}s before next batch (${r.remaining} remaining)...`;
+        pushLiveLog(waitingNextBatchMsg, 'info');
+        if (state.workerState) renderStatusBanner(state.workerState);
         autoChainTimer = setTimeout(runAutoChainedBatch, delayMs);
       } else {
         autoChainActive = false;
+        waitingNextBatchMsg = '';
         syncBtn.textContent = 'Sync Now';
         if (!r.has_more) {
           pushLiveLog('All matching resume emails have been synced.', 'success');
           showToast('All matching resume emails synced!', 'success');
         }
+        if (state.workerState) renderStatusBanner(state.workerState);
       }
     } catch (err) {
       autoChainActive = false;
+      waitingNextBatchMsg = '';
       syncBtn.textContent = 'Sync Now';
       pushLiveLog(`Sync error: ${err.message}`, 'error');
       showToast(err.message, 'error');
@@ -623,14 +684,19 @@ export function renderResumeBankView(container) {
   syncBtn.addEventListener('click', async () => {
     if (autoChainActive) {
       autoChainActive = false;
+      waitingNextBatchMsg = '';
       clearTimeout(autoChainTimer);
       syncBtn.textContent = 'Sync Now';
-      pushLiveLog('Auto-sync stopped by user.', 'warn');
+      pushLiveLog(`Auto-sync stopped by user after ${batchesCompleted} batch(es).`, 'warn');
       showToast('Auto-sync stopped.', 'info');
+      if (state.workerState) renderStatusBanner(state.workerState);
       return;
     }
+    batchesCompleted = 0;
+    maxBatchesTarget = maxBatchesSel.value === 'unlimited' ? 0 : (Number(maxBatchesSel.value) || 10);
     autoChainActive = true;
-    pushLiveLog('Starting continuous Resume Bank batch sync...', 'info');
+    waitingNextBatchMsg = '';
+    pushLiveLog(`Starting auto-sync (max batches: ${maxBatchesTarget === 0 ? 'Unlimited' : maxBatchesTarget})...`, 'info');
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(() => {
       if (!document.body.contains(statusEl)) { clearInterval(pollTimer); return; }

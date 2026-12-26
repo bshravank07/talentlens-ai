@@ -4,7 +4,7 @@ import {
   openFullInsightDrawer, downloadCsv, openBlockingAlert, openLimitationsModal, mapRuntimeErrorAlert,
 } from './ui.js';
 import { getLimits, loadLimitationsConfig, validateClientFiles } from '../../config/limitations.js';
-import { renderResumeBankView } from './resumeBank.js?v=20261226h';
+import { renderResumeBankView } from './resumeBank.js?v=20261226i';
 
 const USER_TABS = [
   { id: 'screening', label: 'Resume Screening', hash: '#/user', icon: 'M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z' },
