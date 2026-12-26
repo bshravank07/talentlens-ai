@@ -543,10 +543,37 @@ export function renderResumeBankView(container) {
         });
       }
 
-      renderPagination(pagEl, data.total || 0, data.page || 1, data.per_page || state.per_page, (p) => {
-        state.page = p;
-        loadResumes();
+      const curPage = Number(data.page || state.page || 1);
+      const curPerPage = Number(data.per_page || state.per_page || 15);
+      const curTotal = Number(data.total || 0);
+      const totalPages = Math.max(1, Math.ceil(curTotal / curPerPage));
+      pagEl.innerHTML = `
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="flex-1 min-w-[240px]">${renderPagination({ page: curPage, perPage: curPerPage, total: curTotal })}</div>
+          <label class="inline-flex items-center gap-1.5 text-xs text-slate-600 pr-2">
+            <span>Rows:</span>
+            <select id="rb-per-page" class="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700">
+              ${[10, 15, 25, 50, 100].map((n) => `<option value="${n}" ${curPerPage === n ? 'selected' : ''}>${n}</option>`).join('')}
+            </select>
+          </label>
+        </div>
+      `;
+      pagEl.querySelectorAll('button[data-page]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const target = Number(btn.dataset.page);
+          if (!target || target < 1 || target > totalPages || target === curPage) return;
+          state.page = target;
+          loadResumes();
+        });
       });
+      const perPageSel = pagEl.querySelector('#rb-per-page');
+      if (perPageSel) {
+        perPageSel.addEventListener('change', () => {
+          state.per_page = Number(perPageSel.value) || 15;
+          state.page = 1;
+          loadResumes();
+        });
+      }
     } catch (err) {
       bodyEl.innerHTML = `<tr><td colspan="8" class="text-center py-8 text-rose-700 text-xs">${esc(err.message)}</td></tr>`;
     }
