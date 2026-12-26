@@ -18,11 +18,14 @@ RewriteRule \.(sqlite|sqlite-wal|sqlite-shm|db|sql|mjs|lock|log|ini)$ - [F,L,NC]
 # Route /api/* requests to PHP front controller
 RewriteRule ^api(/.*)?$ api/index.php [QSA,L]
 
-# Security headers
+# Security headers & cache revalidation (prevent stale HTML/JS/CSS after deploys)
 <IfModule mod_headers.c>
     Header always set X-Content-Type-Options "nosniff"
     Header always set X-Frame-Options "SAMEORIGIN"
     Header always set Referrer-Policy "strict-origin-when-cross-origin"
+    <FilesMatch "\.(html|htm|js|css)$">
+        Header set Cache-Control "no-cache, must-revalidate"
+    </FilesMatch>
 </IfModule>
 
 # Upload limits for batch resume screening & editing (where allowed by cPanel PHP handler)

@@ -1,8 +1,8 @@
-import { apiRequest, setStoredToken } from './api.js';
-import { esc, showToast, openLimitationsModal } from './ui.js';
-import { getLimits, loadLimitationsConfig } from '../../config/limitations.js';
-import { renderAdminPortal } from './admin.js';
-import { renderUserPortal } from './user.js';
+import { apiRequest, setStoredToken } from './api.js?v=20261226';
+import { esc, showToast, openLimitationsModal } from './ui.js?v=20261226';
+import { getLimits, loadLimitationsConfig } from '../../config/limitations.js?v=20261226';
+import { renderAdminPortal } from './admin.js?v=20261226';
+import { renderUserPortal } from './user.js?v=20261226';
 
 const appRoot = document.getElementById('app-root');
 const navAuthSlot = document.getElementById('nav-auth-slot');
