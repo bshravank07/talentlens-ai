@@ -293,6 +293,14 @@
     </form>
   </section>
 
+  <script>
+    if (window.self !== window.top || new URLSearchParams(window.location.search).get('embed') === '1') {
+      document.documentElement.classList.add('is-embedded');
+      const style = document.createElement('style');
+      style.textContent = '.is-embedded .refrly-nav { display: none !important; }';
+      document.head.appendChild(style);
+    }
+  </script>
   <script src="config.js"></script>
   <script src="app.js?v=20261226"></script>
 </body>

@@ -6,8 +6,9 @@ import {
 import { getLimits, loadLimitationsConfig, validateClientFiles } from '../../config/limitations.js';
 
 export function renderUserPortal(container, currentUser, activeTab = 'screening') {
+  const validTabs = ['screening', 'edit', 'tenders'];
   const state = {
-    tab: activeTab === 'edit' ? 'edit' : 'screening',
+    tab: validTabs.includes(activeTab) ? activeTab : 'screening',
     jdFile: null,
     screenResumes: [],
     screenViolation: null, // persistent inline alert when upload guard triggers
@@ -35,6 +36,7 @@ export function renderUserPortal(container, currentUser, activeTab = 'screening'
           <div class="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200/70">
             <button type="button" data-user-tab="screening" class="px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition">Resume Screening</button>
             <button type="button" data-user-tab="edit" class="px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition">Resume Edit</button>
+            <button type="button" data-user-tab="tenders" class="px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition">Tenders</button>
           </div>
         </div>
       </div>
@@ -56,7 +58,25 @@ export function renderUserPortal(container, currentUser, activeTab = 'screening'
         : 'px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold text-slate-600 hover:text-navy-900 transition';
     });
     if (tab === 'screening') renderScreeningView();
-    else renderResumeEditView();
+    else if (tab === 'edit') renderResumeEditView();
+    else renderTendersView();
+  }
+
+  function renderTendersView() {
+    bodyEl.innerHTML = `
+      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        <div class="px-5 py-3 border-b border-slate-200/80 bg-slate-50/70 flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="font-display font-bold text-base text-navy-900">Government Tenders Radar</h2>
+            <p class="text-xs text-slate-500">AP &amp; Telangana eProcurement tenders with new-row highlights and sortable columns.</p>
+          </div>
+          <a href="/tenders/" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-100 transition">
+            Open Full Page &#8599;
+          </a>
+        </div>
+        <iframe src="/tenders/?embed=1" title="GovTender AI — Tenders Portal" class="w-full border-0 bg-slate-50" style="min-height: 78vh;"></iframe>
+      </div>
+    `;
   }
 
   tabBtns.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.userTab)));
