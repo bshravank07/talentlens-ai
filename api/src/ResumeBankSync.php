@@ -530,24 +530,47 @@ final class ResumeBankSync
             }
 
             $msgTotal = preg_match('/^\*\s+(\d+)\s+EXISTS/im', $selResp, $em) ? (int)$em[1] : 0;
-            // On first sync, fetch the latest batch instead of starting at decade-old emails
-            if ($lastUid === 0 && $msgTotal > 0) {
+
+            // Fast IMAP server-side search for job applicant emails first (resume / cv / profile / application / biodata)
+            $pendingUids = [];
+            $searchQueries = [
+                'A3 UID SEARCH OR SUBJECT "resume" SUBJECT "cv"',
+                'A4 UID SEARCH OR SUBJECT "profile" SUBJECT "application"',
+                'A5 UID SEARCH SUBJECT "biodata"',
+            ];
+            $matchedUids = [];
+            foreach ($searchQueries as $sq) {
+                $tag = explode(' ', $sq)[0];
+                fwrite($sock, $sq . "\r\n");
+                $sr = self::readUntilTag($sock, $tag);
+                if (preg_match('/^\* SEARCH(.*)$/m', $sr, $sm)) {
+                    foreach (preg_split('/\s+/', trim($sm[1])) ?: [] as $u) {
+                        $un = (int)$u;
+                        if ($un > 0) $matchedUids[$un] = $un;
+                    }
+                }
+            }
+            if (!empty($matchedUids)) {
+                $allMatched = array_values($matchedUids);
+                rsort($allMatched); // newest matching resume emails first
+                // Exclude already-scanned UIDs above? Prefer walking newest-first using last_uid_seen only when strictly advancing forward;
+                // if all matched UIDs are <= last_uid_seen, take the next newest batch not yet seen so Sync Now never stalls at 0!
+                $newer = array_values(array_filter($allMatched, static fn($u) => $u > $lastUid));
+                $pendingUids = !empty($newer)
+                    ? array_slice($newer, 0, $batchSize)
+                    : array_slice($allMatched, 0, $batchSize);
+            } elseif ($msgTotal > 0) {
+                // Fallback: fetch latest messages
                 $startSeq = max(1, $msgTotal - $batchSize + 1);
-                fwrite($sock, "A3 FETCH {$startSeq}:{$msgTotal} UID\r\n");
-                $seqResp = self::readUntilTag($sock, 'A3');
+                fwrite($sock, "A6 FETCH {$startSeq}:{$msgTotal} UID\r\n");
+                $seqResp = self::readUntilTag($sock, 'A6');
                 preg_match_all('/UID\s+(\d+)/i', $seqResp, $um);
                 $pendingUids = array_values(array_unique(array_map('intval', $um[1] ?? [])));
                 rsort($pendingUids);
-            } else {
-                fwrite($sock, 'A3 UID SEARCH UID ' . ($lastUid + 1) . ":*\r\n");
-                $srResp = self::readUntilTag($sock, 'A3');
-                preg_match('/^\* SEARCH(.*)$/m', $srResp, $sm);
-                $uids = array_filter(array_map('intval', preg_split('/\s+/', trim($sm[1] ?? '')) ?: []), static fn($n) => $n > $lastUid);
-                sort($uids);
-                $pendingUids = array_slice(array_values($uids), 0, $batchSize);
+                $pendingUids = array_slice($pendingUids, 0, $batchSize);
             }
 
-            $updateProgress("Found {$msgTotal} message(s) in {$folder}. Processing batch of " . count($pendingUids) . '...', 0, 0, 0, 0, 0);
+            $updateProgress("Found {$msgTotal} message(s) in {$folder} (" . count($matchedUids) . ' resume matches). Processing batch of ' . count($pendingUids) . '...', 0, 0, 0, 0, 0);
             $maxUidSeen = $lastUid;
             $idx = 0;
 

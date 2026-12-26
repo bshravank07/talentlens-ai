@@ -298,11 +298,33 @@ async function runSingleBatch() {
     await client.login(username, password);
     await client.select(state.imap_folder || 'INBOX');
 
-    const allUids = await client.searchAllUids();
+    // Search server-side for resume/CV/profile/application emails first, newest first
+    const matched = new Set();
+    for (const q of [
+      'UID SEARCH OR SUBJECT "resume" SUBJECT "cv"',
+      'UID SEARCH OR SUBJECT "profile" SUBJECT "application"',
+      'UID SEARCH SUBJECT "biodata"',
+    ]) {
+      try {
+        const res = await client.command(q);
+        const m = res.match(/^\* SEARCH(.*)$/m);
+        if (m) {
+          for (const tok of m[1].trim().split(/\s+/)) {
+            const n = Number(tok);
+            if (Number.isFinite(n) && n > 0) matched.add(n);
+          }
+        }
+      } catch {}
+    }
+
     const lastUid = Number(state.last_uid_seen || 0);
-    const pendingUids = allUids.filter((u) => u > lastUid).slice(0, batchSize);
+    let allUids = matched.size > 0
+      ? [...matched].sort((a, b) => b - a)
+      : (await client.searchAllUids()).sort((a, b) => b - a);
+    const newerUids = allUids.filter((u) => u > lastUid);
+    const pendingUids = (newerUids.length > 0 ? newerUids : allUids).slice(0, batchSize);
     let maxUidSeen = lastUid;
-    updateProgress(`Found ${allUids.length} message(s) in ${state.imap_folder || 'INBOX'}. Queued ${pendingUids.length} for this batch...`);
+    updateProgress(`Found ${allUids.length} resume-matched message(s) in ${state.imap_folder || 'INBOX'}. Processing batch of ${pendingUids.length}...`);
 
     for (let idx = 0; idx < pendingUids.length; idx++) {
       const uid = pendingUids[idx];
