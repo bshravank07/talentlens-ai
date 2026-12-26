@@ -1434,12 +1434,12 @@ try {
             if ($pub['is_paused']) Response::json(['ok' => false, 'error' => 'Resume Bank worker is paused.'], 409);
             if ($pub['in_cooldown']) Response::json(['ok' => false, 'error' => 'Queue is in 4-hour cooldown until ' . $pub['cooldown_until'], 'state' => $pub], 429);
             if ($pub['gmail_username'] === '' || !$pub['has_password']) Response::json(['ok' => false, 'error' => 'Please save your Gmail username and App Password first.'], 400);
-            $worker = escapeshellarg(Config::rootPath('scripts/resume-bank-worker.mjs'));
-            if (function_exists('exec')) {
-                @exec("node {$worker} --once --trigger=manual > /dev/null 2>&1 &");
-                Response::json(['ok' => true, 'started' => true, 'message' => 'Detached worker triggered via cron/background shell. Check status banner for progress.']);
-            }
-            Response::json(['ok' => false, 'error' => 'Shell exec is disabled on this PHP host. Configure a cPanel cron job running: node scripts/resume-bank-worker.mjs --once'], 400);
+
+            @set_time_limit(180);
+            require_once __DIR__ . '/src/ResumeBankSync.php';
+            $result = \TalentLens\ResumeBankSync::runSingleBatch($pdo, 'manual');
+            $result['state'] = $getPublicState($pdo);
+            Response::json($result, !empty($result['ok']) ? 200 : 400);
         }
 
         if ($method === 'GET' && $path === '/user/resume-bank/resumes') {
