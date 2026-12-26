@@ -1344,8 +1344,8 @@ try {
             $newPwd = trim((string)($b['gmail_password'] ?? ''));
             if ($newPwd !== '') {
                 $normPwd = str_contains($host, 'gmail.com') ? (string)preg_replace('/\s+/', '', $newPwd) : $newPwd;
-                $enc = Crypto::encrypt($normPwd);
-                $mask = Crypto::mask($normPwd);
+                $enc = Crypto::encryptSecret($normPwd);
+                $mask = Crypto::maskSecret($normPwd);
             }
             $curBatch = !empty($b['reset_batch_size']) ? $initBatch : max($minBatch, min($initBatch, (int)($cur['current_batch_size'] ?? $initBatch)));
             $pdo->prepare('UPDATE resume_bank_state SET gmail_username=?, gmail_password_encrypted=?, gmail_password_masked=?, imap_host=?, imap_port=?, imap_folder=?, auth_mode=?, initial_batch_size=?, current_batch_size=?, min_batch_size=?, concurrency=?, inter_item_delay_ms=?, inter_batch_delay_ms=?, updated_at=? WHERE id=1')
@@ -1356,7 +1356,7 @@ try {
         if ($method === 'POST' && $path === '/user/resume-bank/test') {
             $cur = $pdo->query('SELECT * FROM resume_bank_state WHERE id = 1')->fetch() ?: [];
             $userImap = trim((string)($cur['gmail_username'] ?? ''));
-            $passImap = !empty($cur['gmail_password_encrypted']) ? Crypto::decrypt((string)$cur['gmail_password_encrypted']) : '';
+            $passImap = !empty($cur['gmail_password_encrypted']) ? Crypto::decryptSecret((string)$cur['gmail_password_encrypted']) : '';
             if ($userImap === '' || $passImap === '') {
                 Response::json(['ok' => false, 'error' => 'Gmail username and App Password are required.'], 400);
             }
@@ -1370,9 +1370,51 @@ try {
                     imap_close($mb);
                     Response::json(['ok' => true, 'message' => "Connected to {$host}:{$port} ({$folder}). Messages found: {$num}."]);
                 }
-                Response::json(['ok' => false, 'error' => imap_last_error() ?: 'IMAP login failed. Ensure you are using a Google App Password.'], 400);
+                $err = (string)(imap_last_error() ?: 'IMAP login failed.');
+                if (stripos($err, 'Application-specific password') !== false || stripos($err, 'Invalid credentials') !== false) {
+                    $err = 'Google rejected your regular Gmail password. Use a 16-character Google App Password (myaccount.google.com/apppasswords).';
+                }
+                Response::json(['ok' => false, 'error' => $err], 400);
             }
-            Response::json(['ok' => false, 'error' => 'PHP imap extension is disabled on this host. Enable php-imap in cPanel or run scripts/resume-bank-worker.mjs via Node.js/PM2/cron.'], 400);
+            // Native PHP TLS IMAP fallback (works on ResellerClub even without php-imap extension)
+            $errno = 0;
+            $errstr = '';
+            $sock = @stream_socket_client("ssl://{$host}:{$port}", $errno, $errstr, 15);
+            if (!$sock) {
+                Response::json(['ok' => false, 'error' => "TLS connection to {$host}:{$port} failed: {$errstr} ({$errno})"], 400);
+            }
+            stream_set_timeout($sock, 15);
+            $readUntilTag = static function ($fp, string $tag): string {
+                $buf = '';
+                while (!feof($fp)) {
+                    $line = fgets($fp, 8192);
+                    if ($line === false) break;
+                    $buf .= $line;
+                    if (preg_match('/^' . preg_quote($tag, '/') . ' (OK|NO|BAD)/i', $line)) break;
+                }
+                return $buf;
+            };
+            $quote = static fn(string $s): string => '"' . str_replace(['\\', '"'], ['\\\\', '\\"'], $s) . '"';
+            fgets($sock, 8192); // server greeting
+            fwrite($sock, 'A1 LOGIN ' . $quote($userImap) . ' ' . $quote($passImap) . "\r\n");
+            $loginResp = $readUntilTag($sock, 'A1');
+            if (!preg_match('/^A1 OK/im', $loginResp)) {
+                @fwrite($sock, "A3 LOGOUT\r\n");
+                @fclose($sock);
+                if (stripos($loginResp, 'Application-specific password') !== false || stripos($loginResp, 'Invalid credentials') !== false) {
+                    Response::json(['ok' => false, 'error' => 'Google rejected your regular Gmail password. Enable 2-Step Verification, generate a 16-character App Password (myaccount.google.com/apppasswords), save it, and test again.'], 400);
+                }
+                Response::json(['ok' => false, 'error' => trim($loginResp) ?: 'IMAP login failed.'], 400);
+            }
+            fwrite($sock, 'A2 SELECT ' . $quote($folder) . "\r\n");
+            $selResp = $readUntilTag($sock, 'A2');
+            @fwrite($sock, "A3 LOGOUT\r\n");
+            @fclose($sock);
+            if (!preg_match('/^A2 OK/im', $selResp)) {
+                Response::json(['ok' => false, 'error' => "Logged in, but could not open folder '{$folder}'."], 400);
+            }
+            $msgCount = preg_match('/^\*\s+(\d+)\s+EXISTS/im', $selResp, $cm) ? (int)$cm[1] : 0;
+            Response::json(['ok' => true, 'message' => "Connected to {$host}:{$port} ({$folder}). Messages found: {$msgCount}."]);
         }
 
         if ($method === 'POST' && $path === '/user/resume-bank/pause') {

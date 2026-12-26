@@ -123,6 +123,7 @@ export function renderResumeBankView(container) {
             </button>
           </div>
         </form>
+        <div id="rb-creds-feedback" class="hidden rounded-xl border px-3.5 py-2.5 text-xs"></div>
       </div>
 
       <!-- Search, Filters & Resume Table -->
@@ -398,6 +399,15 @@ export function renderResumeBankView(container) {
     credsPanel.classList.toggle('hidden', !state.credsOpen);
   });
 
+  const credsFeedback = container.querySelector('#rb-creds-feedback');
+
+  function showCredsFeedback(msg, isError = false) {
+    if (!credsFeedback) return;
+    credsFeedback.className = `rounded-xl border px-3.5 py-2.5 text-xs ${isError ? 'bg-rose-50 border-rose-200 text-rose-800' : 'bg-emerald-50 border-emerald-200 text-emerald-800'}`;
+    credsFeedback.textContent = msg;
+    credsFeedback.classList.remove('hidden');
+  }
+
   credsForm.addEventListener('submit', async (e) => {
     e.preventDefault();
     const fd = new FormData(e.target);
@@ -418,15 +428,24 @@ export function renderResumeBankView(container) {
       state.workerState = r.state;
       renderStatusBanner(r.state);
       fillCredsForm(r.state);
+      showCredsFeedback('Settings encrypted and saved. Click Test Connection to verify IMAP access.', false);
       showToast('Gmail & batch settings encrypted and saved.', 'success');
-    } catch (err) { showToast(err.message, 'error'); }
+    } catch (err) {
+      showCredsFeedback(err.message, true);
+      showToast(err.message, 'error');
+    }
   });
 
   container.querySelector('#rb-btn-test').addEventListener('click', async () => {
+    showCredsFeedback('Testing IMAP TLS connection to Gmail...', false);
     try {
       const r = await apiRequest('/user/resume-bank/test', { method: 'POST', body: {} });
+      showCredsFeedback(r.message || 'IMAP connection succeeded!', false);
       showToast(r.message || 'IMAP connection succeeded!', 'success');
-    } catch (err) { showToast(err.message, 'error'); }
+    } catch (err) {
+      showCredsFeedback(err.message, true);
+      showToast(err.message, 'error');
+    }
   });
 
   pauseBtn.addEventListener('click', async () => {

@@ -388,7 +388,11 @@ async function main() {
       process.exit(0);
     } catch (err) {
       await client.logout();
-      console.log(JSON.stringify({ ok: false, error: err.message }));
+      const rawMsg = String(err.message || '');
+      const friendly = /Application-specific password required|WebLoginRequired|Invalid credentials/i.test(rawMsg)
+        ? 'Google rejected your regular Gmail password. Enable 2-Step Verification on your Google Account, generate a 16-character App Password (myaccount.google.com/apppasswords), paste it into Password / App Password, click Save Settings, then click Test Connection again.'
+        : rawMsg;
+      console.log(JSON.stringify({ ok: false, error: friendly }));
       process.exit(1);
     }
   }
