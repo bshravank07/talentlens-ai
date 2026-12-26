@@ -291,33 +291,87 @@ export async function extractTextSafe(buffer, ext, filename = '') {
   }
 }
 
+export function isLikelyResumeHeuristic(text, filename = '', subject = '') {
+  const fn = String(filename || '').toLowerCase();
+  const sub = String(subject || '').toLowerCase();
+  const body = String(text || '').toLowerCase();
+
+  const RESUME_NAME_RX = /\b(resume|cv|curriculum[\s_-]*vitae|biodata|bio[\s_-]*data|profile|candidate|applicant)\b/i;
+  const NON_RESUME_RX = /\b(invoice|receipt|bill|statement|gst|tax|tds|payslip|salary[\s_-]*slip|offer[\s_-]*letter|appointment|nda|agreement|contract|purchase[\s_-]*order|quotation|quote|brochure|catalogue|catalog|flyer|banner|manual|policy|handbook|timesheet|attendance|holiday|newsletter|ticket|boarding[\s_-]*pass|itinerary|challan|voucher|ledger|balance[\s_-]*sheet|tender[\s_-]*doc|nit|rfp|rfq)\b/i;
+
+  const hasResumeInName = RESUME_NAME_RX.test(fn);
+  const hasResumeInSub = RESUME_NAME_RX.test(sub) || /\b(job\s+application|applying\s+for|application\s+for|naukri|indeed|foundit|monster)\b/i.test(sub);
+  if (!hasResumeInName && NON_RESUME_RX.test(fn)) {
+    return { isResume: false, reason: `Skipped non-resume filename: ${filename}` };
+  }
+
+  const SECTION_PATTERNS = [
+    /\b(work\s+)?experience\b/i,
+    /\beducation(al)?\b/i,
+    /\b(technical\s+|key\s+|core\s+)?skills\b/i,
+    /\b(projects?|responsibilities|roles?\s+and\s+responsibilities)\b/i,
+    /\b(professional\s+)?summary\b|\bcareer\s+objective\b|\bobjective\b/i,
+    /\b(certifications?|achievements?|academic)\b/i,
+    /\b(b\.?\s?tech|m\.?\s?tech|b\.?\s?e\.?|m\.?\s?e\.?|mca|bca|b\.?\s?sc|m\.?\s?sc|mba|bachelor|master)\b/i,
+    /\b(years?\s+of\s+experience|notice\s+period|current\s+ctc|expected\s+ctc)\b/i,
+  ];
+  let sectionHits = 0;
+  for (const rx of SECTION_PATTERNS) {
+    if (rx.test(body)) sectionHits++;
+  }
+
+  const hasContact = /[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/i.test(body) || /(?:\+?\d{1,3}[\s\-.]?)?\d{10}/.test(body);
+
+  if (hasResumeInName && (sectionHits >= 1 || body.length < 30)) {
+    return { isResume: true, reason: 'Filename indicates resume/profile' };
+  }
+  if (hasResumeInSub && sectionHits >= 2) {
+    return { isResume: true, reason: 'Subject and content indicate resume/profile' };
+  }
+  if (sectionHits >= 3 && hasContact) {
+    return { isResume: true, reason: 'Content matches resume structure' };
+  }
+  return { isResume: false, reason: `Skipped non-resume attachment/email (section hits: ${sectionHits})` };
+}
+
 export async function extractResumeFields(db, text, ext, filename = '', hintEmail = '', hintSubject = '') {
+  const heuristicCheck = isLikelyResumeHeuristic(text, filename, hintSubject);
   const heuristic = extractHeuristicFields(`${text}\n${hintSubject}\n${hintEmail}`, filename);
   if (!heuristic.email && hintEmail) heuristic.email = normalizeEmail(hintEmail);
+  heuristic.is_resume = heuristicCheck.isResume;
+  heuristic.skip_reason = heuristicCheck.isResume ? '' : heuristicCheck.reason;
 
   const activeProv = getActiveProvider(db);
   if (activeProv && activeProv.apiKey && String(text || '').trim().length >= 30) {
     try {
       const snippet = String(text).slice(0, 12000);
-      const prompt = `Extract candidate details from this resume text (format: ${ext}, file: ${filename}).
+      const prompt = `Determine whether this document is a job applicant's RESUME, CV, or candidate profile (NOT an invoice, receipt, brochure, tender doc, newsletter, contract, offer letter, or unrelated email).
+If it IS a resume/profile, extract candidate details.
 Return strictly JSON with keys:
 {
+  "is_resume": true or false,
   "name": "Full Name or Unknown Candidate",
   "phone": "primary phone number as string or empty",
   "email": "primary email address or empty",
   "technology": "single primary technology/domain label (e.g. Java, Python, React, AWS, SAP, Data Engineering)",
   "skills": ["up to 12 normalized skill tags"]
 }
-Email metadata hint: sender="${hintEmail}", subject="${hintSubject}".
-Resume text:
+File: "${filename}", format: "${ext}", sender: "${hintEmail}", subject: "${hintSubject}".
+Document text:
 ${snippet}`;
       const res = await generateJson(activeProv, prompt);
       const obj = res?.data && typeof res.data === 'object' ? res.data : {};
+      const aiIsResume = obj.is_resume === undefined ? heuristicCheck.isResume : Boolean(obj.is_resume);
+      if (!aiIsResume) {
+        return { ...heuristic, is_resume: false, skip_reason: 'LLM classified document as non-resume', parse_method: activeProv.provider_type === 'gemini' ? 'gemini' : 'llm' };
+      }
       const aiSkills = Array.isArray(obj.skills)
         ? obj.skills.map((s) => String(s || '').trim()).filter(Boolean).slice(0, 15)
         : [];
       const mergedSkills = [...new Set([...aiSkills, ...heuristic.skills])].slice(0, 15);
       return {
+        is_resume: true,
+        skip_reason: '',
         name: (String(obj.name || '').trim() && obj.name !== 'Unknown Candidate') ? String(obj.name).trim() : heuristic.name,
         phone: String(obj.phone || '').trim() || heuristic.phone,
         email: normalizeEmail(obj.email) || heuristic.email,
@@ -630,6 +684,10 @@ export async function ingestResumeBuffer(db, buffer, originalFilename, opts = {}
 
   const { text, notes } = await extractTextSafe(buffer, ext, originalFilename);
   const fields = await extractResumeFields(db, text, ext, originalFilename, opts.hint_email || '', opts.hint_subject || '');
+  // For automated Gmail sync, strictly skip non-resume/non-profile attachments and emails
+  if (source === 'gmail' && fields.is_resume === false) {
+    return { scanned: 1, added: 0, updated: 0, deduplicated: 0, skipped: 1, failed: 0, reason: fields.skip_reason };
+  }
   const res = upsertCanonicalResume(db, {
     ...fields,
     source,
@@ -643,6 +701,7 @@ export async function ingestResumeBuffer(db, buffer, originalFilename, opts = {}
     added: res.action === 'added' ? 1 : 0,
     updated: res.action === 'updated' ? 1 : 0,
     deduplicated: res.action === 'deduplicated_ignored' ? 1 : 0,
+    skipped: 0,
     failed: 0,
   };
 }

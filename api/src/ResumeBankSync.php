@@ -181,23 +181,73 @@ final class ResumeBankSync
         ];
     }
 
+    private static function isLikelyResumeHeuristic(string $text, string $filename = '', string $subject = ''): bool
+    {
+        $fn = strtolower($filename);
+        $sub = strtolower($subject);
+        $body = strtolower($text);
+
+        $resumeNameRx = '/\b(resume|cv|curriculum[\s_-]*vitae|biodata|bio[\s_-]*data|profile|candidate|applicant)\b/i';
+        $nonResumeRx = '/\b(invoice|receipt|bill|statement|gst|tax|tds|payslip|salary[\s_-]*slip|offer[\s_-]*letter|appointment|nda|agreement|contract|purchase[\s_-]*order|quotation|quote|brochure|catalogue|catalog|flyer|banner|manual|policy|handbook|timesheet|attendance|holiday|newsletter|ticket|boarding[\s_-]*pass|itinerary|challan|voucher|ledger|balance[\s_-]*sheet|tender[\s_-]*doc|nit|rfp|rfq)\b/i';
+
+        $hasResumeName = (bool)preg_match($resumeNameRx, $fn);
+        $hasResumeSub = (bool)preg_match($resumeNameRx, $sub) || (bool)preg_match('/\b(job\s+application|applying\s+for|application\s+for|naukri|indeed|foundit|monster)\b/i', $sub);
+        if (!$hasResumeName && preg_match($nonResumeRx, $fn)) {
+            return false;
+        }
+
+        $sections = [
+            '/\b(work\s+)?experience\b/i',
+            '/\beducation(al)?\b/i',
+            '/\b(technical\s+|key\s+|core\s+)?skills\b/i',
+            '/\b(projects?|responsibilities|roles?\s+and\s+responsibilities)\b/i',
+            '/\b(professional\s+)?summary\b|\bcareer\s+objective\b|\bobjective\b/i',
+            '/\b(certifications?|achievements?|academic)\b/i',
+            '/\b(b\.?\s?tech|m\.?\s?tech|b\.?\s?e\.?|m\.?\s?e\.?|mca|bca|b\.?\s?sc|m\.?\s?sc|mba|bachelor|master)\b/i',
+            '/\b(years?\s+of\s+experience|notice\s+period|current\s+ctc|expected\s+ctc)\b/i',
+        ];
+        $hits = 0;
+        foreach ($sections as $rx) {
+            if (preg_match($rx, $body)) {
+                $hits++;
+            }
+        }
+        $hasContact = (bool)preg_match('/[a-z0-9._%+\-]+@[a-z0-9.\-]+\.[a-z]{2,}/i', $body) || (bool)preg_match('/(?:\+?\d{1,3}[\s\-.]?)?\d{10}/', $body);
+
+        if ($hasResumeName && ($hits >= 1 || strlen($body) < 30)) {
+            return true;
+        }
+        if ($hasResumeSub && $hits >= 2) {
+            return true;
+        }
+        return ($hits >= 3 && $hasContact);
+    }
+
     private static function extractWithAiFallback(PDO $pdo, string $text, string $ext, string $filename, string $hintEmail, string $hintSubject): array
     {
+        $looksLikeResume = self::isLikelyResumeHeuristic($text, $filename, $hintSubject);
         $base = self::extractHeuristic($text . "\n" . $hintSubject . "\n" . $hintEmail, $filename, $hintEmail);
+        $base['is_resume'] = $looksLikeResume;
         if (strlen(trim($text)) < 30) {
             return $base;
         }
         try {
             $active = LlmClient::getActiveProvider($pdo);
             $snippet = substr($text, 0, 10000);
-            $sysPrompt = 'Extract candidate details from resume text and return strictly valid JSON with keys: name, phone, email, technology, skills (array of up to 12 strings).';
+            $sysPrompt = 'Determine if the document is a job applicant resume, CV, or candidate profile (NOT an invoice, receipt, brochure, tender doc, newsletter, offer letter, or unrelated email). Return strictly valid JSON with keys: is_resume (boolean), name, phone, email, technology, skills (array of up to 12 strings).';
             $userPrompt = "Format: {$ext}, file: {$filename}, sender: {$hintEmail}, subject: {$hintSubject}\nText:\n{$snippet}";
             $res = LlmClient::generateJson($active, $sysPrompt, $userPrompt);
             $obj = is_array($res['data'] ?? null) ? $res['data'] : [];
+            $aiIsResume = array_key_exists('is_resume', $obj) ? (bool)$obj['is_resume'] : $looksLikeResume;
+            if (!$aiIsResume) {
+                $base['is_resume'] = false;
+                return $base;
+            }
             $aiSkills = array_values(array_filter(array_map(static fn($s) => trim((string)$s), is_array($obj['skills'] ?? null) ? $obj['skills'] : [])));
             $merged = array_slice(array_values(array_unique(array_merge($aiSkills, $base['skills']))), 0, 15);
             $aiName = trim((string)($obj['name'] ?? ''));
             return [
+                'is_resume' => true,
                 'name' => ($aiName !== '' && $aiName !== 'Unknown Candidate') ? $aiName : $base['name'],
                 'phone' => trim((string)($obj['phone'] ?? '')) ?: $base['phone'],
                 'email' => self::normalizeEmail((string)($obj['email'] ?? '')) ?: $base['email'],
@@ -461,7 +511,7 @@ final class ResumeBankSync
         }
         stream_set_timeout($sock, 25);
 
-        $scanned = 0; $added = 0; $updated = 0; $deduplicated = 0; $failed = 0;
+        $scanned = 0; $added = 0; $updated = 0; $deduplicated = 0; $skippedNonResume = 0; $failed = 0;
         try {
             fgets($sock, 8192);
             $updateProgress("Logging in and opening {$folder}...", 0, 0, 0, 0, 0);
@@ -517,6 +567,9 @@ final class ResumeBankSync
                     if (!empty($parsed['attachments'])) {
                         foreach ($parsed['attachments'] as $att) {
                             $ext = strtolower(pathinfo($att['filename'], PATHINFO_EXTENSION));
+                            if ($ext === 'csv') {
+                                continue; // skip random CSV attachments during auto Gmail sync unless manually uploaded
+                            }
                             $tmp = tempnam(sys_get_temp_dir(), 'rb_');
                             file_put_contents($tmp, $att['buffer']);
                             $txt = '';
@@ -527,6 +580,10 @@ final class ResumeBankSync
                             }
                             @unlink($tmp);
                             $fields = self::extractWithAiFallback($pdo, $txt, $ext, $att['filename'], $parsed['from'], $parsed['subject']);
+                            if (empty($fields['is_resume'])) {
+                                $skippedNonResume++;
+                                continue;
+                            }
                             $fields['source'] = 'gmail';
                             $fields['source_date'] = $sourceDate;
                             $fields['source_ref'] = $ref;
@@ -536,16 +593,20 @@ final class ResumeBankSync
                             elseif ($res['action'] === 'updated') $updated++;
                             else $deduplicated++;
                         }
-                    } elseif (strlen(trim($parsed['textBody'])) > 60) {
+                    } elseif (strlen(trim($parsed['textBody'])) > 120) {
                         $fields = self::extractWithAiFallback($pdo, $parsed['textBody'], 'txt', "email_{$uid}.txt", $parsed['from'], $parsed['subject']);
-                        $fields['source'] = 'gmail';
-                        $fields['source_date'] = $sourceDate;
-                        $fields['source_ref'] = $ref;
-                        $res = self::upsertCanonical($pdo, $fields, $parsed['textBody'], 'txt', "email_{$uid}.txt");
-                        $scanned++;
-                        if ($res['action'] === 'added') $added++;
-                        elseif ($res['action'] === 'updated') $updated++;
-                        else $deduplicated++;
+                        if (!empty($fields['is_resume'])) {
+                            $fields['source'] = 'gmail';
+                            $fields['source_date'] = $sourceDate;
+                            $fields['source_ref'] = $ref;
+                            $res = self::upsertCanonical($pdo, $fields, $parsed['textBody'], 'txt', "email_{$uid}.txt");
+                            $scanned++;
+                            if ($res['action'] === 'added') $added++;
+                            elseif ($res['action'] === 'updated') $updated++;
+                            else $deduplicated++;
+                        } else {
+                            $skippedNonResume++;
+                        }
                     }
                     if ($uid > $maxUidSeen) {
                         $maxUidSeen = $uid;
@@ -563,7 +624,7 @@ final class ResumeBankSync
             @fclose($sock);
 
             $doneAt = gmdate('Y-m-d\TH:i:s\Z');
-            $summary = "Batch of " . count($pendingUids) . ": scanned {$scanned}, +{$added} added, {$updated} updated, {$deduplicated} dupes, {$failed} failed.";
+            $summary = "Batch of " . count($pendingUids) . ": +{$added} resume(s) added, {$updated} updated, {$deduplicated} dupes, {$skippedNonResume} non-resume skipped, {$failed} failed.";
             $pdo->prepare("UPDATE resume_bank_state SET worker_status='idle', cooldown_until=NULL, consecutive_failures=0, last_sync_at=?, last_uid_seen=?, active_job_id=NULL, updated_at=? WHERE id=1")
                 ->execute([$doneAt, $maxUidSeen, $doneAt]);
             $pdo->prepare("UPDATE resume_bank_jobs SET status='completed', items_scanned=?, items_added=?, items_updated=?, items_deduplicated=?, items_failed=?, log_summary=?, finished_at=? WHERE id=?")

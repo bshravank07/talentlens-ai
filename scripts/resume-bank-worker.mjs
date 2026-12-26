@@ -290,7 +290,7 @@ async function runSingleBatch() {
     .run(jobId, isoNow());
 
   const client = new MinimalImapClient(state.imap_host || 'imap.gmail.com', Number(state.imap_port || 993), 25000);
-  let scanned = 0, added = 0, updated = 0, deduplicated = 0, failed = 0;
+  let scanned = 0, added = 0, updated = 0, deduplicated = 0, skippedNonResume = 0, failed = 0;
 
   try {
     await client.connect();
