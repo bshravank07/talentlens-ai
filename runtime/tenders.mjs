@@ -415,7 +415,22 @@ function buildWhere(filters = {}) {
 function orderSql(sortBy) {
   switch (sortBy) {
     case 'date_asc':
-      return 'ORDER BY COALESCE(published_date, scraped_at) ASC, scraped_at ASC, id ASC';
+      return 'ORDER BY COALESCE(published_date, substr(scraped_at, 1, 10)) ASC, scraped_at ASC, id ASC';
+    case 'date_desc':
+    case 'latest':
+      return 'ORDER BY COALESCE(published_date, substr(scraped_at, 1, 10)) DESC, scraped_at DESC, id DESC';
+    case 'tender_id_asc':
+      return "ORDER BY CASE WHEN tender_id IS NULL OR trim(tender_id) = '' THEN 1 ELSE 0 END ASC, LOWER(tender_id) ASC, id ASC";
+    case 'tender_id_desc':
+      return "ORDER BY CASE WHEN tender_id IS NULL OR trim(tender_id) = '' THEN 1 ELSE 0 END ASC, LOWER(tender_id) DESC, id DESC";
+    case 'department_asc':
+      return "ORDER BY CASE WHEN department IS NULL OR trim(department) = '' THEN 1 ELSE 0 END ASC, LOWER(department) ASC, id ASC";
+    case 'department_desc':
+      return "ORDER BY CASE WHEN department IS NULL OR trim(department) = '' THEN 1 ELSE 0 END ASC, LOWER(department) DESC, id DESC";
+    case 'title_asc':
+      return 'ORDER BY LOWER(title) ASC, id ASC';
+    case 'title_desc':
+      return 'ORDER BY LOWER(title) DESC, id DESC';
     case 'closing_asc':
       return 'ORDER BY CASE WHEN closing_date IS NULL THEN 1 ELSE 0 END ASC, closing_date ASC, id DESC';
     case 'closing_desc':
@@ -424,6 +439,38 @@ function orderSql(sortBy) {
       return 'ORDER BY CASE WHEN estimated_value IS NULL THEN 1 ELSE 0 END ASC, estimated_value DESC, id DESC';
     case 'value_asc':
       return 'ORDER BY CASE WHEN estimated_value IS NULL THEN 1 ELSE 0 END ASC, estimated_value ASC, id DESC';
+    case 'portal_asc':
+      return 'ORDER BY LOWER(source_portal) ASC, id DESC';
+    case 'portal_desc':
+      return 'ORDER BY LOWER(source_portal) DESC, id DESC';
+    case 'category_asc':
+      return "ORDER BY LOWER(COALESCE(primary_category, '')) ASC, id DESC";
+    case 'category_desc':
+      return "ORDER BY LOWER(COALESCE(primary_category, '')) DESC, id DESC";
+    case 'status_asc':
+      return 'ORDER BY LOWER(status) ASC, id DESC';
+    case 'status_desc':
+      return 'ORDER BY LOWER(status) DESC, id DESC';
+    case 'location_asc':
+      return "ORDER BY CASE WHEN location IS NULL OR trim(location) = '' THEN 1 ELSE 0 END ASC, LOWER(location) ASC, id ASC";
+    case 'location_desc':
+      return "ORDER BY CASE WHEN location IS NULL OR trim(location) = '' THEN 1 ELSE 0 END ASC, LOWER(location) DESC, id DESC";
+    case 'emd_asc':
+      return 'ORDER BY CASE WHEN emd_amount IS NULL THEN 1 ELSE 0 END ASC, emd_amount ASC, id DESC';
+    case 'emd_desc':
+      return 'ORDER BY CASE WHEN emd_amount IS NULL THEN 1 ELSE 0 END ASC, emd_amount DESC, id DESC';
+    case 'doc_fee_asc':
+      return 'ORDER BY CASE WHEN document_fee IS NULL THEN 1 ELSE 0 END ASC, document_fee ASC, id DESC';
+    case 'doc_fee_desc':
+      return 'ORDER BY CASE WHEN document_fee IS NULL THEN 1 ELSE 0 END ASC, document_fee DESC, id DESC';
+    case 'tender_type_asc':
+      return "ORDER BY CASE WHEN tender_type IS NULL OR trim(tender_type) = '' THEN 1 ELSE 0 END ASC, LOWER(tender_type) ASC, id ASC";
+    case 'tender_type_desc':
+      return "ORDER BY CASE WHEN tender_type IS NULL OR trim(tender_type) = '' THEN 1 ELSE 0 END ASC, LOWER(tender_type) DESC, id DESC";
+    case 'reference_no_asc':
+      return "ORDER BY CASE WHEN reference_no IS NULL OR trim(reference_no) = '' THEN 1 ELSE 0 END ASC, LOWER(reference_no) ASC, id ASC";
+    case 'reference_no_desc':
+      return "ORDER BY CASE WHEN reference_no IS NULL OR trim(reference_no) = '' THEN 1 ELSE 0 END ASC, LOWER(reference_no) DESC, id DESC";
     default:
       return 'ORDER BY COALESCE(published_date, substr(scraped_at, 1, 10)) DESC, scraped_at DESC, id DESC';
   }

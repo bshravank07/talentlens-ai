@@ -142,11 +142,24 @@
           </select>
 
           <select id="filterSort" aria-label="Sort order">
-            <option value="latest">Sort: Latest First</option>
+            <option value="latest">Sort: Date (Newest)</option>
+            <option value="date_asc">Date (Oldest)</option>
+            <option value="tender_id_asc">Tender ID (A–Z)</option>
+            <option value="tender_id_desc">Tender ID (Z–A)</option>
+            <option value="department_asc">Department (A–Z)</option>
+            <option value="department_desc">Department (Z–A)</option>
+            <option value="title_asc">Tender Details (A–Z)</option>
+            <option value="title_desc">Tender Details (Z–A)</option>
             <option value="closing_asc">Closing Soonest</option>
+            <option value="closing_desc">Closing Latest</option>
             <option value="value_desc">Highest Value</option>
             <option value="value_asc">Lowest Value</option>
-            <option value="date_asc">Oldest First</option>
+            <option value="portal_asc">Portal (A–Z)</option>
+            <option value="portal_desc">Portal (Z–A)</option>
+            <option value="category_asc">Category (A–Z)</option>
+            <option value="category_desc">Category (Z–A)</option>
+            <option value="status_asc">Status (A–Z)</option>
+            <option value="status_desc">Status (Z–A)</option>
           </select>
 
           <button id="btnToggleAdvanced" class="btn btn-secondary" type="button" aria-expanded="false">
@@ -195,6 +208,13 @@
 
       <!-- Tenders Table -->
       <section class="panel table-panel" aria-label="Tenders table">
+        <div class="table-legend" id="tableLegend" aria-live="polite">
+          <div class="legend-items">
+            <span class="legend-item"><span class="legend-swatch legend-swatch-new" aria-hidden="true"></span>Newly added (last 24h)</span>
+            <span class="legend-item"><span class="legend-swatch legend-swatch-old" aria-hidden="true"></span>Earlier / existing rows</span>
+          </div>
+          <div class="legend-hint" id="tableLegendCounts">Click any column header to sort ascending / descending</div>
+        </div>
         <div class="table-scroll">
           <table class="tender-table" id="tenderTable">
             <thead>

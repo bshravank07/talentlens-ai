@@ -64,6 +64,7 @@
     columnsPopover: document.getElementById('columnsPopover'),
     tableHeadRow: document.getElementById('tableHeadRow'),
     tableBody: document.getElementById('tableBody'),
+    tableLegendCounts: document.getElementById('tableLegendCounts'),
     paginationInfo: document.getElementById('paginationInfo'),
     pageSizeSelect: document.getElementById('pageSizeSelect'),
     pageButtons: document.getElementById('pageButtons'),
@@ -172,6 +173,50 @@
     return '<span class="badge badge-open">Open</span>';
   }
 
+  const NEW_ROW_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+  function isNewTender(t) {
+    if (!t?.scraped_at) return false;
+    const ms = Date.parse(t.scraped_at);
+    if (!Number.isFinite(ms)) return false;
+    return Date.now() - ms <= NEW_ROW_WINDOW_MS;
+  }
+
+  const COLUMN_SORT_MAP = {
+    published_date: { asc: 'date_asc', desc: 'latest', defaultDir: 'desc' },
+    tender_id: { asc: 'tender_id_asc', desc: 'tender_id_desc', defaultDir: 'asc' },
+    department: { asc: 'department_asc', desc: 'department_desc', defaultDir: 'asc' },
+    details: { asc: 'title_asc', desc: 'title_desc', defaultDir: 'asc' },
+    estimated_value: { asc: 'value_asc', desc: 'value_desc', defaultDir: 'desc' },
+    closing_date: { asc: 'closing_asc', desc: 'closing_desc', defaultDir: 'asc' },
+    source_portal: { asc: 'portal_asc', desc: 'portal_desc', defaultDir: 'asc' },
+    primary_category: { asc: 'category_asc', desc: 'category_desc', defaultDir: 'asc' },
+    status: { asc: 'status_asc', desc: 'status_desc', defaultDir: 'asc' },
+    location: { asc: 'location_asc', desc: 'location_desc', defaultDir: 'asc' },
+    emd_amount: { asc: 'emd_asc', desc: 'emd_desc', defaultDir: 'desc' },
+    document_fee: { asc: 'doc_fee_asc', desc: 'doc_fee_desc', defaultDir: 'desc' },
+    tender_type: { asc: 'tender_type_asc', desc: 'tender_type_desc', defaultDir: 'asc' },
+    reference_no: { asc: 'reference_no_asc', desc: 'reference_no_desc', defaultDir: 'asc' },
+  };
+
+  function getActiveSortForColumn(colKey) {
+    const cfg = COLUMN_SORT_MAP[colKey];
+    if (!cfg) return null;
+    if (state.sortBy === cfg.asc) return 'asc';
+    if (state.sortBy === cfg.desc || (colKey === 'published_date' && state.sortBy === 'date_desc')) {
+      return 'desc';
+    }
+    return null;
+  }
+
+  function syncSortDropdown() {
+    if (!els.filterSort) return;
+    const hasOption = Array.from(els.filterSort.options).some((opt) => opt.value === state.sortBy);
+    if (hasOption) {
+      els.filterSort.value = state.sortBy;
+    }
+  }
+
   function buildFilterQuery(includePaging = true) {
     const params = new URLSearchParams();
     if (includePaging) {
@@ -232,14 +277,28 @@
 
   function renderTableHeader(cols) {
     els.tableHeadRow.innerHTML = cols
-      .map((c) => `<th class="${c.cls || ''}">${escapeHtml(c.label)}</th>`)
+      .map((c) => {
+        const activeDir = getActiveSortForColumn(c.key);
+        const ariaSort = activeDir === 'asc' ? 'ascending' : activeDir === 'desc' ? 'descending' : 'none';
+        const indicator = activeDir === 'asc' ? '&#9650;' : activeDir === 'desc' ? '&#9660;' : '&#8693;';
+        const nextDirLabel = activeDir === 'asc' ? 'descending' : 'ascending';
+        return `<th class="${c.cls || ''}" aria-sort="${ariaSort}">
+          <button type="button" class="th-sort-btn ${activeDir ? 'is-sorted' : ''}" data-sort-col="${escapeHtml(c.key)}" title="Sort by ${escapeHtml(c.label)} (${nextDirLabel})">
+            <span>${escapeHtml(c.label)}</span>
+            <span class="sort-indicator" aria-hidden="true">${indicator}</span>
+          </button>
+        </th>`;
+      })
       .join('');
   }
 
-  function renderCell(t, colKey) {
+  function renderCell(t, colKey, isNew = false) {
     switch (colKey) {
       case 'published_date':
-        return `<td class="col-date">${escapeHtml(formatDateShort(t.published_date || t.scraped_at))}</td>`;
+        return `<td class="col-date">
+          <div>${escapeHtml(formatDateShort(t.published_date || t.scraped_at))}</div>
+          ${isNew ? '<div class="date-new-wrap"><span class="badge badge-new" title="Added in the last 24 hours">New</span></div>' : ''}
+        </td>`;
       case 'tender_id':
         return `<td><span class="tender-id-pill">${escapeHtml(t.tender_id || `#${t.id}`)}</span></td>`;
       case 'department':
@@ -300,17 +359,29 @@
     renderTableHeader(cols);
 
     if (!items || items.length === 0) {
+      if (els.tableLegendCounts) {
+        els.tableLegendCounts.textContent = '0 rows on this page · Click any column header to sort';
+      }
       els.tableBody.innerHTML = `<tr><td colspan="${cols.length}" class="empty-cell">No tenders match your current search and filters. Try broadening your filters or clicking Sync Now.</td></tr>`;
       return;
     }
 
+    let newCount = 0;
     els.tableBody.innerHTML = items
-      .map(
-        (t) => `<tr data-id="${t.id}" tabindex="0" role="button" aria-label="View details for ${escapeHtml(t.title)}">
-          ${cols.map((c) => renderCell(t, c.key)).join('')}
-        </tr>`
-      )
+      .map((t) => {
+        const isNew = isNewTender(t);
+        if (isNew) newCount += 1;
+        const rowCls = isNew ? 'row-new' : 'row-old';
+        return `<tr class="${rowCls}" data-id="${t.id}" tabindex="0" role="button" aria-label="${isNew ? 'New tender: ' : 'View details for '}${escapeHtml(t.title)}">
+          ${cols.map((c) => renderCell(t, c.key, isNew)).join('')}
+        </tr>`;
+      })
       .join('');
+
+    if (els.tableLegendCounts) {
+      const oldCount = items.length - newCount;
+      els.tableLegendCounts.textContent = `This page: ${newCount} new · ${oldCount} earlier · Click any column header to sort`;
+    }
   }
 
   function renderPagination(data) {
@@ -418,6 +489,7 @@
         <span class="badge badge-portal">${escapeHtml(t.source_portal)}</span>
         <span class="badge badge-cat">${escapeHtml(t.primary_category || 'IT Services')}</span>
         ${statusBadge(t.status)}
+        ${isNewTender(t) ? '<span class="badge badge-new">New (24h)</span>' : ''}
         ${t.is_sample ? '<span class="badge badge-sample">Sample Data</span>' : ''}
       `;
       els.drawerTitle.textContent = t.title;
@@ -771,6 +843,26 @@
       els.columnsPopover.classList.add('hidden');
       els.btnColumnsMenu.setAttribute('aria-expanded', 'false');
     }
+  });
+
+  // Column Header Sort Toggle (Ascending / Descending)
+  els.tableHeadRow.addEventListener('click', (e) => {
+    const btn = e.target.closest('button[data-sort-col]');
+    if (!btn) return;
+    const colKey = btn.getAttribute('data-sort-col');
+    const cfg = COLUMN_SORT_MAP[colKey];
+    if (!cfg) return;
+    const currentDir = getActiveSortForColumn(colKey);
+    if (currentDir === 'asc') {
+      state.sortBy = cfg.desc;
+    } else if (currentDir === 'desc') {
+      state.sortBy = cfg.asc;
+    } else {
+      state.sortBy = cfg.defaultDir === 'desc' ? cfg.desc : cfg.asc;
+    }
+    state.page = 1;
+    syncSortDropdown();
+    loadTenders();
   });
 
   // Row Click -> Slide-over Detail Drawer
