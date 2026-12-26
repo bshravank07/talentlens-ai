@@ -58,6 +58,23 @@ export function renderResumeBankView(container) {
       <!-- Status / Cooldown / Adaptive Backoff Banner -->
       <div id="rb-status-banner" class="rounded-2xl border border-slate-200 bg-white p-4 text-xs"></div>
 
+      <!-- Dedicated Live Background Activity Notification Box -->
+      <div id="rb-live-box" class="rounded-2xl border border-slate-800 bg-slate-950 text-slate-100 shadow-sm overflow-hidden">
+        <div class="px-4 py-2 bg-slate-900 border-b border-slate-800 flex items-center justify-between gap-2 text-[11px]">
+          <div class="flex items-center gap-2 font-semibold">
+            <span id="rb-live-dot" class="w-2 h-2 rounded-full bg-emerald-400"></span>
+            <span>Live Background Activity</span>
+          </div>
+          <div class="flex items-center gap-2">
+            <button type="button" id="rb-btn-log-clear" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-semibold">Clear</button>
+            <button type="button" id="rb-btn-log-toggle" class="px-2 py-0.5 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-[10px] font-semibold">Hide</button>
+          </div>
+        </div>
+        <div id="rb-live-log" class="px-4 py-2.5 font-mono text-[11px] leading-relaxed max-h-40 overflow-y-auto space-y-1 text-slate-200">
+          <div class="text-slate-400">Waiting for background activity...</div>
+        </div>
+      </div>
+
       <!-- Credentials & Adaptive Batch Settings Panel -->
       <div id="rb-creds-panel" class="hidden bg-white rounded-2xl border border-slate-200/80 shadow-sm p-5 space-y-4">
         <div class="flex flex-wrap items-start justify-between gap-2 border-b border-slate-100 pb-3">
@@ -173,7 +190,32 @@ export function renderResumeBankView(container) {
   `;
 
   const statusEl = container.querySelector('#rb-status-banner');
+  const liveLogEl = container.querySelector('#rb-live-log');
+  const liveDotEl = container.querySelector('#rb-live-dot');
   const credsPanel = container.querySelector('#rb-creds-panel');
+  const liveMessages = [];
+  let lastLoggedSummary = '';
+
+  function pushLiveLog(msg, level = 'info') {
+    if (!msg) return;
+    const t = new Date().toLocaleTimeString('en-IN', { hour12: false });
+    const color = level === 'error' ? 'text-rose-400' : (level === 'success' ? 'text-emerald-400' : (level === 'warn' ? 'text-amber-300' : 'text-sky-300'));
+    liveMessages.push(`<div class="flex gap-2"><span class="text-slate-500 shrink-0">[${t}]</span><span class="${color}">${esc(msg)}</span></div>`);
+    if (liveMessages.length > 60) liveMessages.shift();
+    if (liveLogEl) {
+      liveLogEl.innerHTML = liveMessages.join('');
+      liveLogEl.scrollTop = liveLogEl.scrollHeight;
+    }
+  }
+
+  container.querySelector('#rb-btn-log-clear').addEventListener('click', () => {
+    liveMessages.length = 0;
+    liveLogEl.innerHTML = '<div class="text-slate-400">Activity log cleared.</div>';
+  });
+  container.querySelector('#rb-btn-log-toggle').addEventListener('click', (e) => {
+    const hidden = liveLogEl.classList.toggle('hidden');
+    e.target.textContent = hidden ? 'Show' : 'Hide';
+  });
   const credsForm = container.querySelector('#rb-creds-form');
   const pauseBtn = container.querySelector('#rb-btn-pause');
   const syncBtn = container.querySelector('#rb-btn-sync');
@@ -357,6 +399,20 @@ export function renderResumeBankView(container) {
       const ws = await apiRequest('/user/resume-bank/state');
       const curCount = Number(ws.stats?.active_resumes ?? 0);
       state.workerState = ws;
+      if (liveDotEl) {
+        liveDotEl.className = `w-2 h-2 rounded-full ${ws.worker_status === 'running' ? 'bg-blue-400 animate-ping' : (ws.in_cooldown ? 'bg-rose-500' : (ws.is_paused ? 'bg-amber-400' : 'bg-emerald-400'))}`;
+      }
+      const latestJob = (ws.recent_jobs || [])[0] || null;
+      const summaryKey = latestJob ? `${latestJob.id}:${latestJob.status}:${latestJob.log_summary || latestJob.error_message || ''}` : `idle:${ws.worker_status}`;
+      if (summaryKey !== lastLoggedSummary) {
+        lastLoggedSummary = summaryKey;
+        if (latestJob) {
+          const lvl = latestJob.status === 'cooldown' || latestJob.error_message ? 'error' : (latestJob.status === 'completed' ? 'success' : 'info');
+          pushLiveLog(`Job #${latestJob.id} (${latestJob.status.toUpperCase()}): ${latestJob.log_summary || latestJob.error_message || 'Running...'}`, lvl);
+        } else {
+          pushLiveLog(`Worker status: ${ws.worker_status}. Ready to sync.`, 'info');
+        }
+      }
       renderStatusBanner(ws);
       if (!isAutoPoll) fillCredsForm(ws);
       if (lastSeenActiveCount >= 0 && curCount !== lastSeenActiveCount) {
@@ -524,13 +580,22 @@ export function renderResumeBankView(container) {
   });
 
   syncBtn.addEventListener('click', async () => {
+    pushLiveLog('Starting Resume Bank sync in background...', 'info');
+    if (pollTimer) clearInterval(pollTimer);
+    pollTimer = setInterval(() => {
+      if (!document.body.contains(statusEl)) { clearInterval(pollTimer); return; }
+      loadState(true);
+    }, 2000);
     try {
       const r = await apiRequest('/user/resume-bank/sync', { method: 'POST', body: {} });
-      showToast(r.message || 'Detached background worker started.', 'success');
-      setTimeout(() => { loadState(); loadResumes(); }, 2000);
+      pushLiveLog(r.summary || r.message || 'Sync finished.', r.ok === false ? 'error' : 'success');
+      showToast(r.summary || r.message || 'Sync complete.', r.ok === false ? 'error' : 'success');
+      loadState(true);
+      loadResumes();
     } catch (err) {
+      pushLiveLog(`Sync error: ${err.message}`, 'error');
       showToast(err.message, 'error');
-      loadState();
+      loadState(true);
     }
   });
 
