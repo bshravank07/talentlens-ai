@@ -579,24 +579,64 @@ export function renderResumeBankView(container) {
     } catch (err) { showToast(err.message, 'error'); }
   });
 
+  let autoChainActive = false;
+  let autoChainTimer = null;
+
+  async function runAutoChainedBatch() {
+    if (!autoChainActive || !document.body.contains(statusEl)) {
+      autoChainActive = false;
+      syncBtn.textContent = 'Sync Now';
+      return;
+    }
+    if (state.workerState?.is_paused || state.workerState?.in_cooldown) {
+      autoChainActive = false;
+      syncBtn.textContent = 'Sync Now';
+      return;
+    }
+    syncBtn.textContent = 'Stop Auto-Sync';
+    try {
+      const r = await apiRequest('/user/resume-bank/sync', { method: 'POST', body: {} });
+      pushLiveLog(r.summary || r.message || 'Batch completed.', r.ok === false ? 'error' : 'success');
+      loadState(true);
+      loadResumes();
+      if (r.has_more && autoChainActive && !r.state?.is_paused && !r.state?.in_cooldown) {
+        const delayMs = Math.max(2000, Number(r.state?.inter_batch_delay_ms || state.workerState?.inter_batch_delay_ms || 5000));
+        pushLiveLog(`Waiting ${Math.round(delayMs / 1000)}s before next batch (${r.remaining} remaining)...`, 'info');
+        autoChainTimer = setTimeout(runAutoChainedBatch, delayMs);
+      } else {
+        autoChainActive = false;
+        syncBtn.textContent = 'Sync Now';
+        if (!r.has_more) {
+          pushLiveLog('All matching resume emails have been synced.', 'success');
+          showToast('All matching resume emails synced!', 'success');
+        }
+      }
+    } catch (err) {
+      autoChainActive = false;
+      syncBtn.textContent = 'Sync Now';
+      pushLiveLog(`Sync error: ${err.message}`, 'error');
+      showToast(err.message, 'error');
+      loadState(true);
+    }
+  }
+
   syncBtn.addEventListener('click', async () => {
-    pushLiveLog('Starting Resume Bank sync in background...', 'info');
+    if (autoChainActive) {
+      autoChainActive = false;
+      clearTimeout(autoChainTimer);
+      syncBtn.textContent = 'Sync Now';
+      pushLiveLog('Auto-sync stopped by user.', 'warn');
+      showToast('Auto-sync stopped.', 'info');
+      return;
+    }
+    autoChainActive = true;
+    pushLiveLog('Starting continuous Resume Bank batch sync...', 'info');
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(() => {
       if (!document.body.contains(statusEl)) { clearInterval(pollTimer); return; }
       loadState(true);
     }, 2000);
-    try {
-      const r = await apiRequest('/user/resume-bank/sync', { method: 'POST', body: {} });
-      pushLiveLog(r.summary || r.message || 'Sync finished.', r.ok === false ? 'error' : 'success');
-      showToast(r.summary || r.message || 'Sync complete.', r.ok === false ? 'error' : 'success');
-      loadState(true);
-      loadResumes();
-    } catch (err) {
-      pushLiveLog(`Sync error: ${err.message}`, 'error');
-      showToast(err.message, 'error');
-      loadState(true);
-    }
+    runAutoChainedBatch();
   });
 
   container.querySelector('#rb-upload-input').addEventListener('change', async (e) => {

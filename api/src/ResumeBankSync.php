@@ -550,15 +550,17 @@ final class ResumeBankSync
                     }
                 }
             }
+            $allMatched = [];
             if (!empty($matchedUids)) {
                 $allMatched = array_values($matchedUids);
                 rsort($allMatched); // newest matching resume emails first
-                // Exclude already-scanned UIDs above? Prefer walking newest-first using last_uid_seen only when strictly advancing forward;
-                // if all matched UIDs are <= last_uid_seen, take the next newest batch not yet seen so Sync Now never stalls at 0!
-                $newer = array_values(array_filter($allMatched, static fn($u) => $u > $lastUid));
-                $pendingUids = !empty($newer)
-                    ? array_slice($newer, 0, $batchSize)
-                    : array_slice($allMatched, 0, $batchSize);
+                // Track scanned UIDs via last_uid_seen: when walking newest-first on repeated batches,
+                // prefer UIDs older than last_uid_seen (and newer than the highest) so auto-chained batches advance cleanly!
+                $older = array_values(array_filter($allMatched, static fn($u) => $lastUid === 0 || $u < $lastUid));
+                $pendingUids = !empty($older)
+                    ? array_slice($older, 0, $batchSize)
+                    : [];
+                $remainingCount = max(0, count($older) - count($pendingUids));
             } elseif ($msgTotal > 0) {
                 // Fallback: fetch latest messages
                 $startSeq = max(1, $msgTotal - $batchSize + 1);
@@ -568,10 +570,13 @@ final class ResumeBankSync
                 $pendingUids = array_values(array_unique(array_map('intval', $um[1] ?? [])));
                 rsort($pendingUids);
                 $pendingUids = array_slice($pendingUids, 0, $batchSize);
+                $remainingCount = 0;
+            } else {
+                $remainingCount = 0;
             }
 
-            $updateProgress("Found {$msgTotal} message(s) in {$folder} (" . count($matchedUids) . ' resume matches). Processing batch of ' . count($pendingUids) . '...', 0, 0, 0, 0, 0);
-            $maxUidSeen = $lastUid;
+            $updateProgress("Found {$msgTotal} message(s) in {$folder} (" . count($matchedUids) . ' resume matches, ' . $remainingCount . ' left after this batch). Processing ' . count($pendingUids) . '...', 0, 0, 0, 0, 0);
+            $nextCursorUid = $lastUid;
             $idx = 0;
 
             foreach ($pendingUids as $uid) {
@@ -631,11 +636,12 @@ final class ResumeBankSync
                             $skippedNonResume++;
                         }
                     }
-                    if ($uid > $maxUidSeen) {
-                        $maxUidSeen = $uid;
+                    // Advance cursor downward through newest-first matching resume emails
+                    if ($nextCursorUid === 0 || $uid < $nextCursorUid) {
+                        $nextCursorUid = $uid;
                     }
-                    $pdo->prepare('UPDATE resume_bank_state SET last_uid_seen=?, updated_at=? WHERE id=1')->execute([$maxUidSeen, gmdate('Y-m-d\TH:i:s\Z')]);
-                    $updateProgress("Processed {$idx}/" . count($pendingUids) . " (UID {$uid}) — +{$added} added, {$updated} updated, {$deduplicated} dupes", $scanned, $added, $updated, $deduplicated, $failed);
+                    $pdo->prepare('UPDATE resume_bank_state SET last_uid_seen=?, updated_at=? WHERE id=1')->execute([$nextCursorUid, gmdate('Y-m-d\TH:i:s\Z')]);
+                    $updateProgress("Processed {$idx}/" . count($pendingUids) . " (UID {$uid}) — +{$added} added, {$updated} updated, {$deduplicated} dupes, {$skippedNonResume} skipped", $scanned, $added, $updated, $deduplicated, $failed);
                 } catch (Throwable $ie) {
                     $failed++;
                     $updateProgress("Error on UID {$uid}: " . $ie->getMessage(), $scanned, $added, $updated, $deduplicated, $failed);
@@ -647,13 +653,25 @@ final class ResumeBankSync
             @fclose($sock);
 
             $doneAt = gmdate('Y-m-d\TH:i:s\Z');
-            $summary = "Batch of " . count($pendingUids) . ": +{$added} resume(s) added, {$updated} updated, {$deduplicated} dupes, {$skippedNonResume} non-resume skipped, {$failed} failed.";
+            $summary = "Batch of " . count($pendingUids) . ": +{$added} resume(s) added, {$updated} updated, {$deduplicated} dupes, {$skippedNonResume} non-resume skipped, {$failed} failed. Remaining: {$remainingCount}.";
             $pdo->prepare("UPDATE resume_bank_state SET worker_status='idle', cooldown_until=NULL, consecutive_failures=0, last_sync_at=?, last_uid_seen=?, active_job_id=NULL, updated_at=? WHERE id=1")
-                ->execute([$doneAt, $maxUidSeen, $doneAt]);
+                ->execute([$doneAt, $nextCursorUid, $doneAt]);
             $pdo->prepare("UPDATE resume_bank_jobs SET status='completed', items_scanned=?, items_added=?, items_updated=?, items_deduplicated=?, items_failed=?, log_summary=?, finished_at=? WHERE id=?")
                 ->execute([$scanned, $added, $updated, $deduplicated, $failed, $summary, $doneAt, $jobId]);
 
-            return ['ok' => true, 'status' => 'completed', 'summary' => $summary, 'scanned' => $scanned, 'added' => $added, 'updated' => $updated, 'deduplicated' => $deduplicated, 'failed' => $failed];
+            return [
+                'ok' => true,
+                'status' => 'completed',
+                'summary' => $summary,
+                'scanned' => $scanned,
+                'added' => $added,
+                'updated' => $updated,
+                'deduplicated' => $deduplicated,
+                'skipped' => $skippedNonResume,
+                'failed' => $failed,
+                'has_more' => $remainingCount > 0 && count($pendingUids) > 0,
+                'remaining' => $remainingCount,
+            ];
         } catch (Throwable $e) {
             @fwrite($sock, "Z1 LOGOUT\r\n");
             @fclose($sock);
