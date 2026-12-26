@@ -23,7 +23,9 @@ export function renderResumeBankView(container) {
     workerState: null,
   };
   let countdownTimer = null;
+  let pollTimer = null;
   let searchTimer = null;
+  let lastSeenActiveCount = -1;
 
   container.innerHTML = `
     <div class="space-y-5">
@@ -230,26 +232,77 @@ export function renderResumeBankView(container) {
     syncBtn.disabled = ws.is_paused || ws.in_cooldown;
 
     const draw = () => {
-      statusEl.className = `rounded-2xl border p-4 text-xs ${ws.in_cooldown ? 'border-rose-300 bg-rose-50/60' : 'border-slate-200 bg-white'}`;
+      const latestJob = (ws.recent_jobs || [])[0] || null;
+      const isRunning = ws.worker_status === 'running';
+      const batchTotal = Math.max(1, Number(latestJob?.batch_size_used || ws.current_batch_size || 10));
+      const scannedCount = Number(latestJob?.items_scanned || 0);
+      const pct = isRunning
+        ? Math.max(8, Math.min(95, Math.round((scannedCount / batchTotal) * 100)))
+        : (latestJob?.status === 'completed' ? 100 : (ws.in_cooldown ? 100 : 0));
+      const barColor = ws.in_cooldown
+        ? 'bg-rose-500'
+        : (isRunning ? 'bg-blue-600 animate-pulse' : (ws.is_paused ? 'bg-amber-500' : (latestJob?.status === 'completed' ? 'bg-emerald-500' : 'bg-slate-300')));
+
+      let liveMessage = 'Ready to sync. Click Sync Now to start ingesting resumes in the background.';
+      if (ws.in_cooldown) {
+        liveMessage = `Paused in 4-hour cooldown after error. Next attempt after countdown hits 00:00:00.`;
+      } else if (ws.is_paused) {
+        liveMessage = 'Worker is paused by user. Click Resume to continue background ingestion.';
+      } else if (isRunning) {
+        liveMessage = latestJob?.log_summary || 'Background worker is actively connecting to Gmail and processing resumes...';
+      } else if (latestJob) {
+        liveMessage = latestJob.log_summary || latestJob.error_message || `Last job #${latestJob.id}: ${latestJob.status}`;
+      } else if (ws.gmail_username && ws.has_password) {
+        liveMessage = 'Credentials saved and ready. Click Sync Now to start the first background batch.';
+      } else {
+        liveMessage = 'Gmail credentials not configured yet. Open Gmail & Sync Settings to add your App Password.';
+      }
+
+      statusEl.className = `rounded-2xl border p-4 text-xs ${ws.in_cooldown ? 'border-rose-300 bg-rose-50/60' : (isRunning ? 'border-blue-300 bg-blue-50/40' : 'border-slate-200 bg-white')}`;
       statusEl.innerHTML = `
         <div class="flex flex-wrap items-center justify-between gap-3">
           <div class="flex flex-wrap items-center gap-x-4 gap-y-1.5">
-            <span class="px-2.5 py-0.5 rounded-full border font-bold uppercase text-[10px] tracking-wider ${badgeCls}">Worker: ${esc(ws.worker_status)}</span>
+            <span class="px-2.5 py-0.5 rounded-full border font-bold uppercase text-[10px] tracking-wider ${badgeCls}">
+              ${isRunning ? '<span class="inline-block w-1.5 h-1.5 rounded-full bg-blue-600 animate-ping mr-1.5"></span>' : ''}Worker: ${esc(ws.worker_status)}
+            </span>
             <span><strong>Active Resumes:</strong> ${esc(ws.stats?.active_resumes ?? 0)}</span>
             <span><strong>Batch Limit:</strong> <span class="font-mono font-bold">${esc(ws.current_batch_size)}</span> / ${esc(ws.initial_batch_size)} <span class="text-slate-400">(floor ${esc(ws.min_batch_size)})</span></span>
             <span><strong>Last Sync:</strong> ${ws.last_sync_at ? esc(formatDateTime(ws.last_sync_at)) : 'Never'}</span>
             <span><strong>Gmail:</strong> ${ws.gmail_username ? esc(ws.gmail_username) : '<span class="text-amber-700">Not configured</span>'}</span>
           </div>
-          ${ws.in_cooldown ? `
-            <div class="flex items-center gap-2">
+          <div class="flex items-center gap-2">
+            ${ws.in_cooldown ? `
               <span class="font-mono font-bold text-rose-700">Cooldown: ${formatCountdown(rem)}</span>
               <button type="button" id="rb-btn-clear-cd" class="px-2.5 py-1 rounded-lg border border-rose-300 bg-white text-rose-700 font-semibold hover:bg-rose-50">Clear Cooldown</button>
-            </div>
-          ` : ''}
+            ` : ''}
+            <button type="button" id="rb-btn-refresh-status" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-slate-600 font-semibold hover:bg-slate-50">↻ Refresh</button>
+          </div>
         </div>
+
+        <!-- Live Background Activity Progress Bar -->
+        <div class="mt-3 pt-3 border-t border-slate-200/70 space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+            <span class="font-medium text-slate-700">${esc(liveMessage)}</span>
+            ${latestJob ? `
+              <span class="font-mono text-slate-500">
+                Scanned: <strong>${esc(latestJob.items_scanned ?? 0)}</strong> ·
+                +${esc(latestJob.items_added ?? 0)} added ·
+                ${esc(latestJob.items_updated ?? 0)} updated ·
+                ${esc(latestJob.items_deduplicated ?? 0)} dupes ·
+                ${esc(latestJob.items_failed ?? 0)} failed
+              </span>
+            ` : ''}
+          </div>
+          <div class="w-full h-2.5 rounded-full bg-slate-200/80 overflow-hidden" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100">
+            <div class="h-full rounded-full transition-all duration-500 ${barColor}" style="width: ${pct}%;"></div>
+          </div>
+        </div>
+
         ${ws.last_backoff_reason ? `<div class="mt-2 text-amber-800"><strong>Backoff:</strong> ${esc(ws.last_backoff_reason)}</div>` : ''}
         ${ws.last_error ? `<div class="mt-1 text-rose-700"><strong>Last Error:</strong> ${esc(ws.last_error)} ${ws.last_error_at ? `(${esc(formatDateTime(ws.last_error_at))})` : ''}</div>` : ''}
       `;
+      const refBtn = statusEl.querySelector('#rb-btn-refresh-status');
+      if (refBtn) refBtn.addEventListener('click', () => { loadState(); loadResumes(); });
       const clearBtn = statusEl.querySelector('#rb-btn-clear-cd');
       if (clearBtn) {
         clearBtn.addEventListener('click', async () => {
@@ -264,6 +317,13 @@ export function renderResumeBankView(container) {
     };
 
     draw();
+    clearInterval(pollTimer);
+    if (ws.worker_status === 'running') {
+      pollTimer = setInterval(() => {
+        if (!document.body.contains(statusEl)) { clearInterval(pollTimer); return; }
+        loadState(true);
+      }, 4000);
+    }
     if (ws.in_cooldown && rem > 0) {
       countdownTimer = setInterval(() => {
         rem -= 1;
@@ -292,12 +352,17 @@ export function renderResumeBankView(container) {
     hint.textContent = ws.has_password ? `(saved: ${ws.gmail_password_masked})` : '(required for sync)';
   }
 
-  async function loadState() {
+  async function loadState(isAutoPoll = false) {
     try {
       const ws = await apiRequest('/user/resume-bank/state');
+      const curCount = Number(ws.stats?.active_resumes ?? 0);
       state.workerState = ws;
       renderStatusBanner(ws);
-      fillCredsForm(ws);
+      if (!isAutoPoll) fillCredsForm(ws);
+      if (lastSeenActiveCount >= 0 && curCount !== lastSeenActiveCount) {
+        loadResumes();
+      }
+      lastSeenActiveCount = curCount;
 
       const jobs = ws.recent_jobs || [];
       if (!jobs.length) {

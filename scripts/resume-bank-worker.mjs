@@ -272,10 +272,19 @@ async function runSingleBatch() {
   const batchSize = Math.max(1, Number(state.current_batch_size || state.initial_batch_size || 10));
   const interItemDelay = Math.max(200, Number(state.inter_item_delay_ms || 1200));
   const jobInfo = db.prepare(`
-    INSERT INTO resume_bank_jobs (trigger_type, status, batch_size_used, started_at)
-    VALUES (?, 'running', ?, ?)
-  `).run(TRIGGER_TYPE, batchSize, isoNow());
+    INSERT INTO resume_bank_jobs (trigger_type, status, batch_size_used, log_summary, started_at)
+    VALUES (?, 'running', ?, ?, ?)
+  `).run(TRIGGER_TYPE, batchSize, `Connecting to ${state.imap_host || 'imap.gmail.com'}:${state.imap_port || 993}...`, isoNow());
   const jobId = Number(jobInfo.lastInsertRowid);
+
+  const updateProgress = (msg, s = 0, a = 0, u = 0, d = 0, f = 0) => {
+    db.prepare(`
+      UPDATE resume_bank_jobs SET
+        items_scanned = ?, items_added = ?, items_updated = ?,
+        items_deduplicated = ?, items_failed = ?, log_summary = ?
+      WHERE id = ?
+    `).run(s, a, u, d, f, String(msg || '').slice(0, 500), jobId);
+  };
 
   db.prepare(`UPDATE resume_bank_state SET worker_status = 'running', active_job_id = ?, updated_at = ? WHERE id = 1`)
     .run(jobId, isoNow());
@@ -285,6 +294,7 @@ async function runSingleBatch() {
 
   try {
     await client.connect();
+    updateProgress(`Logging in and opening ${state.imap_folder || 'INBOX'}...`);
     await client.login(username, password);
     await client.select(state.imap_folder || 'INBOX');
 
@@ -292,8 +302,11 @@ async function runSingleBatch() {
     const lastUid = Number(state.last_uid_seen || 0);
     const pendingUids = allUids.filter((u) => u > lastUid).slice(0, batchSize);
     let maxUidSeen = lastUid;
+    updateProgress(`Found ${allUids.length} message(s) in ${state.imap_folder || 'INBOX'}. Queued ${pendingUids.length} for this batch...`);
 
-    for (const uid of pendingUids) {
+    for (let idx = 0; idx < pendingUids.length; idx++) {
+      const uid = pendingUids[idx];
+      updateProgress(`Processing email ${idx + 1}/${pendingUids.length} (UID ${uid})...`, scanned, added, updated, deduplicated, failed);
       try {
         const raw = await client.fetchRawMessage(uid);
         const parsed = parseEmailSimple(raw);
@@ -332,8 +345,11 @@ async function runSingleBatch() {
           failed += res.failed;
         }
         if (uid > maxUidSeen) maxUidSeen = uid;
+        db.prepare('UPDATE resume_bank_state SET last_uid_seen = ?, updated_at = ? WHERE id = 1').run(maxUidSeen, isoNow());
+        updateProgress(`Processed ${idx + 1}/${pendingUids.length} (UID ${uid}) — +${added} added, ${updated} updated, ${deduplicated} dupes`, scanned, added, updated, deduplicated, failed);
       } catch (itemErr) {
         failed += 1;
+        updateProgress(`Error on UID ${uid}: ${itemErr.message}`, scanned, added, updated, deduplicated, failed);
         if (/5\d\d|timeout|ECONNRESET|ETIMEDOUT|ENOTFOUND|socket/i.test(String(itemErr.message || ''))) {
           throw itemErr; // escalate hosting/network failures to trigger 4h cooldown + backoff
         }
