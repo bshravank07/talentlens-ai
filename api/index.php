@@ -1206,6 +1206,271 @@ try {
             Response::json(['ok' => true]);
         }
 
+        // ---- Resume Bank Endpoints (PHP 8+ / cPanel parity) ----
+        if (str_starts_with($path, '/user/resume-bank')) {
+            $pdo->exec("
+                CREATE TABLE IF NOT EXISTS resume_bank_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    gmail_username TEXT NOT NULL DEFAULT '',
+                    gmail_password_encrypted TEXT,
+                    gmail_password_masked TEXT,
+                    imap_host TEXT NOT NULL DEFAULT 'imap.gmail.com',
+                    imap_port INTEGER NOT NULL DEFAULT 993,
+                    imap_folder TEXT NOT NULL DEFAULT 'INBOX',
+                    auth_mode TEXT NOT NULL DEFAULT 'app_password',
+                    initial_batch_size INTEGER NOT NULL DEFAULT 10,
+                    current_batch_size INTEGER NOT NULL DEFAULT 10,
+                    min_batch_size INTEGER NOT NULL DEFAULT 2,
+                    concurrency INTEGER NOT NULL DEFAULT 1,
+                    inter_item_delay_ms INTEGER NOT NULL DEFAULT 1200,
+                    inter_batch_delay_ms INTEGER NOT NULL DEFAULT 5000,
+                    worker_status TEXT NOT NULL DEFAULT 'idle',
+                    is_paused INTEGER NOT NULL DEFAULT 0 CHECK (is_paused IN (0, 1)),
+                    cooldown_until TEXT,
+                    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+                    last_error TEXT,
+                    last_error_at TEXT,
+                    last_backoff_reason TEXT,
+                    last_sync_at TEXT,
+                    last_uid_seen INTEGER NOT NULL DEFAULT 0,
+                    active_job_id INTEGER,
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                );
+                CREATE TABLE IF NOT EXISTS resume_bank_items (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    candidate_name TEXT NOT NULL DEFAULT 'Unknown Candidate',
+                    phone_raw TEXT NOT NULL DEFAULT '',
+                    phone_normalized TEXT NOT NULL DEFAULT '',
+                    email_raw TEXT NOT NULL DEFAULT '',
+                    email_normalized TEXT NOT NULL DEFAULT '',
+                    technology TEXT NOT NULL DEFAULT '',
+                    skills_json TEXT NOT NULL DEFAULT '[]',
+                    skills_text TEXT NOT NULL DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'gmail',
+                    source_ref TEXT NOT NULL DEFAULT '',
+                    file_format TEXT NOT NULL DEFAULT '',
+                    original_filename TEXT NOT NULL DEFAULT '',
+                    stored_filename TEXT NOT NULL DEFAULT '',
+                    stored_path TEXT NOT NULL DEFAULT '',
+                    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+                    source_date TEXT NOT NULL,
+                    parse_method TEXT NOT NULL DEFAULT 'heuristic',
+                    parse_notes TEXT NOT NULL DEFAULT '',
+                    status TEXT NOT NULL DEFAULT 'active',
+                    replaced_by_id INTEGER,
+                    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+                );
+                CREATE TABLE IF NOT EXISTS resume_bank_jobs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    trigger_type TEXT NOT NULL DEFAULT 'manual',
+                    status TEXT NOT NULL DEFAULT 'running',
+                    batch_size_used INTEGER NOT NULL DEFAULT 10,
+                    items_scanned INTEGER NOT NULL DEFAULT 0,
+                    items_added INTEGER NOT NULL DEFAULT 0,
+                    items_updated INTEGER NOT NULL DEFAULT 0,
+                    items_deduplicated INTEGER NOT NULL DEFAULT 0,
+                    items_failed INTEGER NOT NULL DEFAULT 0,
+                    backoff_applied INTEGER NOT NULL DEFAULT 0 CHECK (backoff_applied IN (0, 1)),
+                    error_message TEXT,
+                    log_summary TEXT,
+                    started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                    finished_at TEXT
+                );
+            ");
+            $pdo->prepare('INSERT OR IGNORE INTO resume_bank_state (id, updated_at) VALUES (1, ?)')->execute([gmdate('Y-m-d\TH:i:s\Z')]);
+            $rbDir = Config::rootPath('storage/resume-bank');
+            if (!is_dir($rbDir)) @mkdir($rbDir, 0755, true);
+
+            $getPublicState = static function (PDO $db): array {
+                $r = $db->query('SELECT * FROM resume_bank_state WHERE id = 1')->fetch() ?: [];
+                $nowMs = time();
+                $cooldownTs = !empty($r['cooldown_until']) ? strtotime((string)$r['cooldown_until']) : 0;
+                $inCooldown = $cooldownTs && $cooldownTs > $nowMs;
+                $activeCnt = (int)$db->query("SELECT COUNT(*) FROM resume_bank_items WHERE status = 'active'")->fetchColumn();
+                $archCnt = (int)$db->query("SELECT COUNT(*) FROM resume_bank_items WHERE status = 'archived'")->fetchColumn();
+                $jobs = $db->query('SELECT * FROM resume_bank_jobs ORDER BY id DESC LIMIT 10')->fetchAll();
+                return [
+                    'gmail_username' => (string)($r['gmail_username'] ?? ''),
+                    'has_password' => !empty($r['gmail_password_encrypted']),
+                    'gmail_password_masked' => (string)($r['gmail_password_masked'] ?? ''),
+                    'imap_host' => (string)($r['imap_host'] ?? 'imap.gmail.com'),
+                    'imap_port' => (int)($r['imap_port'] ?? 993),
+                    'imap_folder' => (string)($r['imap_folder'] ?? 'INBOX'),
+                    'auth_mode' => (string)($r['auth_mode'] ?? 'app_password'),
+                    'initial_batch_size' => (int)($r['initial_batch_size'] ?? 10),
+                    'current_batch_size' => (int)($r['current_batch_size'] ?? 10),
+                    'min_batch_size' => (int)($r['min_batch_size'] ?? 2),
+                    'concurrency' => (int)($r['concurrency'] ?? 1),
+                    'inter_item_delay_ms' => (int)($r['inter_item_delay_ms'] ?? 1200),
+                    'inter_batch_delay_ms' => (int)($r['inter_batch_delay_ms'] ?? 5000),
+                    'worker_status' => $inCooldown ? 'cooldown' : (!empty($r['is_paused']) ? 'paused' : (string)($r['worker_status'] ?? 'idle')),
+                    'is_paused' => !empty($r['is_paused']),
+                    'in_cooldown' => $inCooldown,
+                    'cooldown_until' => $r['cooldown_until'] ?? null,
+                    'cooldown_remaining_seconds' => $inCooldown ? ($cooldownTs - $nowMs) : 0,
+                    'consecutive_failures' => (int)($r['consecutive_failures'] ?? 0),
+                    'last_error' => $r['last_error'] ?? null,
+                    'last_error_at' => $r['last_error_at'] ?? null,
+                    'last_backoff_reason' => $r['last_backoff_reason'] ?? null,
+                    'last_sync_at' => $r['last_sync_at'] ?? null,
+                    'last_uid_seen' => (int)($r['last_uid_seen'] ?? 0),
+                    'active_job_id' => !empty($r['active_job_id']) ? (int)$r['active_job_id'] : null,
+                    'stats' => ['active_resumes' => $activeCnt, 'archived_duplicates' => $archCnt],
+                    'recent_jobs' => $jobs,
+                ];
+            };
+        }
+
+        if ($method === 'GET' && $path === '/user/resume-bank/state') {
+            Response::json($getPublicState($pdo));
+        }
+
+        if ($method === 'PUT' && $path === '/user/resume-bank/credentials') {
+            $b = Response::readJsonBody();
+            $cur = $pdo->query('SELECT * FROM resume_bank_state WHERE id = 1')->fetch() ?: [];
+            $username = array_key_exists('gmail_username', $b) ? strtolower(trim((string)$b['gmail_username'])) : (string)($cur['gmail_username'] ?? '');
+            $host = trim((string)($b['imap_host'] ?? $cur['imap_host'] ?? 'imap.gmail.com')) ?: 'imap.gmail.com';
+            $port = max(1, min(65535, (int)($b['imap_port'] ?? $cur['imap_port'] ?? 993)));
+            $folder = trim((string)($b['imap_folder'] ?? $cur['imap_folder'] ?? 'INBOX')) ?: 'INBOX';
+            $authMode = (($b['auth_mode'] ?? 'app_password') === 'oauth') ? 'oauth' : 'app_password';
+            $initBatch = max(1, min(50, (int)($b['initial_batch_size'] ?? $cur['initial_batch_size'] ?? 10)));
+            $minBatch = max(1, min($initBatch, (int)($b['min_batch_size'] ?? $cur['min_batch_size'] ?? 2)));
+            $concurrency = max(1, min(4, (int)($b['concurrency'] ?? $cur['concurrency'] ?? 1)));
+            $itemDelay = max(200, min(15000, (int)($b['inter_item_delay_ms'] ?? $cur['inter_item_delay_ms'] ?? 1200)));
+            $batchDelay = max(1000, min(60000, (int)($b['inter_batch_delay_ms'] ?? $cur['inter_batch_delay_ms'] ?? 5000)));
+            $enc = $cur['gmail_password_encrypted'] ?? null;
+            $mask = $cur['gmail_password_masked'] ?? null;
+            $newPwd = trim((string)($b['gmail_password'] ?? ''));
+            if ($newPwd !== '') {
+                $normPwd = str_contains($host, 'gmail.com') ? (string)preg_replace('/\s+/', '', $newPwd) : $newPwd;
+                $enc = Crypto::encrypt($normPwd);
+                $mask = Crypto::mask($normPwd);
+            }
+            $curBatch = !empty($b['reset_batch_size']) ? $initBatch : max($minBatch, min($initBatch, (int)($cur['current_batch_size'] ?? $initBatch)));
+            $pdo->prepare('UPDATE resume_bank_state SET gmail_username=?, gmail_password_encrypted=?, gmail_password_masked=?, imap_host=?, imap_port=?, imap_folder=?, auth_mode=?, initial_batch_size=?, current_batch_size=?, min_batch_size=?, concurrency=?, inter_item_delay_ms=?, inter_batch_delay_ms=?, updated_at=? WHERE id=1')
+                ->execute([$username, $enc, $mask, $host, $port, $folder, $authMode, $initBatch, $curBatch, $minBatch, $concurrency, $itemDelay, $batchDelay, gmdate('Y-m-d\TH:i:s\Z')]);
+            Response::json(['ok' => true, 'state' => $getPublicState($pdo)]);
+        }
+
+        if ($method === 'POST' && $path === '/user/resume-bank/test') {
+            $cur = $pdo->query('SELECT * FROM resume_bank_state WHERE id = 1')->fetch() ?: [];
+            $userImap = trim((string)($cur['gmail_username'] ?? ''));
+            $passImap = !empty($cur['gmail_password_encrypted']) ? Crypto::decrypt((string)$cur['gmail_password_encrypted']) : '';
+            if ($userImap === '' || $passImap === '') {
+                Response::json(['ok' => false, 'error' => 'Gmail username and App Password are required.'], 400);
+            }
+            $host = (string)($cur['imap_host'] ?? 'imap.gmail.com');
+            $port = (int)($cur['imap_port'] ?? 993);
+            $folder = (string)($cur['imap_folder'] ?? 'INBOX');
+            if (function_exists('imap_open')) {
+                $mb = @imap_open("{{$host}:{$port}/imap/ssl}{$folder}", $userImap, $passImap, OP_READONLY, 1);
+                if ($mb) {
+                    $num = imap_num_msg($mb);
+                    imap_close($mb);
+                    Response::json(['ok' => true, 'message' => "Connected to {$host}:{$port} ({$folder}). Messages found: {$num}."]);
+                }
+                Response::json(['ok' => false, 'error' => imap_last_error() ?: 'IMAP login failed. Ensure you are using a Google App Password.'], 400);
+            }
+            Response::json(['ok' => false, 'error' => 'PHP imap extension is disabled on this host. Enable php-imap in cPanel or run scripts/resume-bank-worker.mjs via Node.js/PM2/cron.'], 400);
+        }
+
+        if ($method === 'POST' && $path === '/user/resume-bank/pause') {
+            $b = Response::readJsonBody();
+            $pause = array_key_exists('is_paused', $b) ? (!empty($b['is_paused']) ? 1 : 0) : 1;
+            $now = gmdate('Y-m-d\TH:i:s\Z');
+            if (!empty($b['clear_cooldown'])) {
+                $pdo->prepare('UPDATE resume_bank_state SET is_paused=?, worker_status=?, cooldown_until=NULL, updated_at=? WHERE id=1')->execute([$pause, $pause ? 'paused' : 'idle', $now]);
+            } else {
+                $pdo->prepare("UPDATE resume_bank_state SET is_paused=?, worker_status=CASE WHEN cooldown_until IS NOT NULL THEN worker_status ELSE ? END, updated_at=? WHERE id=1")->execute([$pause, $pause ? 'paused' : 'idle', $now]);
+            }
+            Response::json(['ok' => true, 'state' => $getPublicState($pdo)]);
+        }
+
+        if ($method === 'POST' && $path === '/user/resume-bank/sync') {
+            $pub = $getPublicState($pdo);
+            if ($pub['is_paused']) Response::json(['ok' => false, 'error' => 'Resume Bank worker is paused.'], 409);
+            if ($pub['in_cooldown']) Response::json(['ok' => false, 'error' => 'Queue is in 4-hour cooldown until ' . $pub['cooldown_until'], 'state' => $pub], 429);
+            if ($pub['gmail_username'] === '' || !$pub['has_password']) Response::json(['ok' => false, 'error' => 'Please save your Gmail username and App Password first.'], 400);
+            $worker = escapeshellarg(Config::rootPath('scripts/resume-bank-worker.mjs'));
+            if (function_exists('exec')) {
+                @exec("node {$worker} --once --trigger=manual > /dev/null 2>&1 &");
+                Response::json(['ok' => true, 'started' => true, 'message' => 'Detached worker triggered via cron/background shell. Check status banner for progress.']);
+            }
+            Response::json(['ok' => false, 'error' => 'Shell exec is disabled on this PHP host. Configure a cPanel cron job running: node scripts/resume-bank-worker.mjs --once'], 400);
+        }
+
+        if ($method === 'GET' && $path === '/user/resume-bank/resumes') {
+            $search = trim((string)($_GET['search'] ?? ''));
+            $tech = trim((string)($_GET['technology'] ?? ''));
+            $src = trim((string)($_GET['source'] ?? ''));
+            $fmt = strtolower(trim((string)($_GET['file_format'] ?? '')));
+            $sortBy = (string)($_GET['sort_by'] ?? 'date');
+            $sortDir = strtolower((string)($_GET['sort_dir'] ?? 'desc')) === 'asc' ? 'ASC' : 'DESC';
+            $page = max(1, (int)($_GET['page'] ?? 1));
+            $perPage = max(1, min(100, (int)($_GET['per_page'] ?? 15)));
+            $sortMap = ['date' => 'source_date', 'name' => 'LOWER(candidate_name)', 'phone' => 'phone_normalized', 'email' => 'LOWER(email_raw)', 'technology' => 'LOWER(technology)', 'skill' => 'LOWER(skills_text)', 'source' => 'LOWER(source)'];
+            $orderCol = $sortMap[$sortBy] ?? 'source_date';
+
+            $where = ["status = 'active'"];
+            $params = [];
+            if ($search !== '') {
+                $t = "%{$search}%";
+                $where[] = '(candidate_name LIKE ? OR phone_raw LIKE ? OR email_raw LIKE ? OR technology LIKE ? OR skills_text LIKE ? OR source_ref LIKE ? OR original_filename LIKE ?)';
+                array_push($params, $t, $t, $t, $t, $t, $t, $t);
+            }
+            if ($tech !== '' && $tech !== 'all') { $where[] = 'LOWER(technology) = LOWER(?)'; $params[] = $tech; }
+            if ($src !== '' && $src !== 'all') { $where[] = 'LOWER(source) = LOWER(?)'; $params[] = $src; }
+            if ($fmt !== '' && $fmt !== 'all') { $where[] = 'LOWER(file_format) = ?'; $params[] = $fmt; }
+            $wSql = 'WHERE ' . implode(' AND ', $where);
+            $cnt = $pdo->prepare("SELECT COUNT(*) FROM resume_bank_items {$wSql}");
+            $cnt->execute($params);
+            $total = (int)$cnt->fetchColumn();
+            $stmt = $pdo->prepare("SELECT id, candidate_name, phone_raw, phone_normalized, email_raw, email_normalized, technology, skills_json, skills_text, source, source_ref, file_format, original_filename, file_size_bytes, source_date, parse_method, parse_notes, status, created_at, updated_at FROM resume_bank_items {$wSql} ORDER BY {$orderCol} {$sortDir}, id DESC LIMIT ? OFFSET ?");
+            $stmt->execute(array_merge($params, [$perPage, ($page - 1) * $perPage]));
+            $rows = array_map(static function ($r) {
+                $r['skills'] = json_decode((string)($r['skills_json'] ?? '[]'), true) ?: [];
+                return $r;
+            }, $stmt->fetchAll());
+            $techs = $pdo->query("SELECT DISTINCT technology FROM resume_bank_items WHERE status = 'active' AND technology != '' ORDER BY LOWER(technology) ASC")->fetchAll(PDO::FETCH_COLUMN);
+            Response::json(['items' => $rows, 'total' => $total, 'page' => $page, 'per_page' => $perPage, 'technologies' => $techs]);
+        }
+
+        if ($method === 'GET' && preg_match('#^/user/resume-bank/resumes/(\d+)/download$#', $path, $m)) {
+            $stmt = $pdo->prepare('SELECT * FROM resume_bank_items WHERE id = ? LIMIT 1');
+            $stmt->execute([(int)$m[1]]);
+            $rec = $stmt->fetch();
+            if (!$rec) Response::json(['error' => 'Resume not found.'], 404);
+            $absPath = Config::rootPath((string)$rec['stored_path']);
+            if (!is_file($absPath)) Response::json(['error' => 'Stored resume file is missing.'], 404);
+            $ext = strtolower((string)($rec['file_format'] ?? pathinfo((string)$rec['original_filename'], PATHINFO_EXTENSION)));
+            $mime = match ($ext) {
+                'pdf' => 'application/pdf',
+                'docx' => 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+                'doc' => 'application/msword',
+                'csv' => 'text/csv; charset=utf-8',
+                default => 'text/plain; charset=utf-8',
+            };
+            header('Content-Type: ' . $mime);
+            header('Content-Disposition: attachment; filename="' . str_replace('"', '', (string)$rec['original_filename']) . '"');
+            header('Content-Length: ' . filesize($absPath));
+            header('Cache-Control: private, no-store');
+            readfile($absPath);
+            exit;
+        }
+
+        if ($method === 'DELETE' && preg_match('#^/user/resume-bank/resumes/(\d+)$#', $path, $m)) {
+            $stmt = $pdo->prepare('SELECT * FROM resume_bank_items WHERE id = ? LIMIT 1');
+            $stmt->execute([(int)$m[1]]);
+            $rec = $stmt->fetch();
+            if ($rec) {
+                $absPath = Config::rootPath((string)$rec['stored_path']);
+                if (is_file($absPath)) @unlink($absPath);
+                $pdo->prepare('DELETE FROM resume_bank_items WHERE id = ?')->execute([(int)$rec['id']]);
+            }
+            Response::json(['ok' => true]);
+        }
+
         Response::json(['error' => 'User endpoint not found.'], 404);
     }
 

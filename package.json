@@ -9,6 +9,7 @@
     "start": "node server.mjs",
     "dev": "node server.mjs",
     "crawl:tenders": "node scripts/crawl-tenders.mjs",
+    "worker:resume-bank": "node scripts/resume-bank-worker.mjs --daemon",
     "build:resellerclub": "node scripts/build-resellerclub.mjs"
   },
   "engines": {

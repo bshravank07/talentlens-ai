@@ -13,6 +13,16 @@ import {
 } from './runtime/llm.mjs';
 import { getLimitations, validateUploadedBuffer } from './config/limitations.mjs';
 import { getTendersDb, handleTendersApi } from './runtime/tenders.mjs';
+import { execFile } from 'node:child_process';
+import {
+  RESUME_BANK_DIR,
+  ensureResumeBankSchema,
+  ensureResumeBankDir,
+  getPublicResumeBankState,
+  saveResumeBankCredentials,
+  ingestResumeBuffer,
+  spawnDetachedWorker,
+} from './runtime/resumeBank.mjs';
 
 const PORT = Number(getConfig('PORT', '3080')) || 3080;
 const COOKIE_NAME = getConfig('SESSION_COOKIE_NAME', 'talentlens_session');
@@ -1070,6 +1080,194 @@ async function handleApi(req, res, urlObj) {
         const abs = path.join(ROOT_DIR, rec.stored_path);
         if (fs.existsSync(abs)) fs.unlinkSync(abs);
         db.prepare('DELETE FROM edited_resumes WHERE id = ?').run(rec.id);
+      }
+      return sendJson(res, { ok: true });
+    }
+
+    // ---- Resume Bank Endpoints ----
+    if (apiPath.startsWith('/user/resume-bank')) {
+      ensureResumeBankSchema(db);
+    }
+
+    if (method === 'GET' && apiPath === '/user/resume-bank/state') {
+      return sendJson(res, getPublicResumeBankState(db));
+    }
+
+    if (method === 'PUT' && apiPath === '/user/resume-bank/credentials') {
+      const b = await readJsonBody(req);
+      const state = saveResumeBankCredentials(db, b);
+      return sendJson(res, { ok: true, state });
+    }
+
+    if (method === 'POST' && apiPath === '/user/resume-bank/test') {
+      const workerScript = path.join(ROOT_DIR, 'scripts', 'resume-bank-worker.mjs');
+      const result = await new Promise((resolve) => {
+        execFile(process.execPath, [workerScript, '--test-imap'], { cwd: ROOT_DIR, timeout: 20000 }, (err, stdout, stderr) => {
+          const out = String(stdout || '').trim();
+          try {
+            const parsed = out ? JSON.parse(out.split('\n').pop()) : null;
+            if (parsed) return resolve({ status: parsed.ok ? 200 : 400, data: parsed });
+          } catch {}
+          resolve({ status: 400, data: { ok: false, error: err?.message || stderr || 'IMAP connection test failed.' } });
+        });
+      });
+      return sendJson(res, result.data, result.status);
+    }
+
+    if (method === 'POST' && apiPath === '/user/resume-bank/sync') {
+      const pub = getPublicResumeBankState(db);
+      if (pub.is_paused) {
+        return sendJson(res, { ok: false, error: 'Resume Bank worker is paused. Click Resume before syncing.' }, 409);
+      }
+      if (pub.in_cooldown) {
+        return sendJson(res, {
+          ok: false,
+          error: `Queue is in 4-hour cooldown until ${pub.cooldown_until}. Last error: ${pub.last_error || 'Hosting/network failure'}.`,
+          state: pub,
+        }, 429);
+      }
+      if (!pub.gmail_username || !pub.has_password) {
+        return sendJson(res, { ok: false, error: 'Please save your Gmail username and App Password first.' }, 400);
+      }
+      const pid = spawnDetachedWorker('manual');
+      return sendJson(res, { ok: true, started: true, pid, message: 'Detached background worker started. You may close the browser safely.' });
+    }
+
+    if (method === 'POST' && apiPath === '/user/resume-bank/pause') {
+      const b = await readJsonBody(req);
+      const pause = b.is_paused !== undefined ? (b.is_paused ? 1 : 0) : 1;
+      const clearCooldown = Boolean(b.clear_cooldown);
+      const now = isoNow();
+      if (clearCooldown) {
+        db.prepare('UPDATE resume_bank_state SET is_paused = ?, worker_status = ?, cooldown_until = NULL, updated_at = ? WHERE id = 1')
+          .run(pause, pause ? 'paused' : 'idle', now);
+      } else {
+        db.prepare('UPDATE resume_bank_state SET is_paused = ?, worker_status = CASE WHEN cooldown_until IS NOT NULL THEN worker_status ELSE ? END, updated_at = ? WHERE id = 1')
+          .run(pause, pause ? 'paused' : 'idle', now);
+      }
+      return sendJson(res, { ok: true, state: getPublicResumeBankState(db) });
+    }
+
+    if (method === 'GET' && apiPath === '/user/resume-bank/resumes') {
+      const search = String(q.get('search') || '').trim();
+      const technology = String(q.get('technology') || '').trim();
+      const source = String(q.get('source') || '').trim();
+      const fileFormat = String(q.get('file_format') || '').trim().toLowerCase();
+      const showArchived = q.get('include_archived') === '1';
+      const sortBy = String(q.get('sort_by') || 'date');
+      const sortDir = String(q.get('sort_dir') || 'desc').toLowerCase() === 'asc' ? 'ASC' : 'DESC';
+      const page = Math.max(1, Number(q.get('page') || 1));
+      const perPage = Math.max(1, Math.min(100, Number(q.get('per_page') || 15)));
+
+      const sortMap = {
+        date: 'source_date',
+        name: 'LOWER(candidate_name)',
+        phone: 'phone_normalized',
+        email: 'LOWER(email_raw)',
+        technology: 'LOWER(technology)',
+        skill: 'LOWER(skills_text)',
+        source: 'LOWER(source)',
+      };
+      const orderCol = sortMap[sortBy] || 'source_date';
+
+      const where = [];
+      const params = [];
+      if (!showArchived) where.push("status = 'active'");
+      if (search) {
+        const t = `%${search}%`;
+        where.push('(candidate_name LIKE ? OR phone_raw LIKE ? OR email_raw LIKE ? OR technology LIKE ? OR skills_text LIKE ? OR source_ref LIKE ? OR original_filename LIKE ?)');
+        params.push(t, t, t, t, t, t, t);
+      }
+      if (technology && technology !== 'all') { where.push('LOWER(technology) = LOWER(?)'); params.push(technology); }
+      if (source && source !== 'all') { where.push('LOWER(source) = LOWER(?)'); params.push(source); }
+      if (fileFormat && fileFormat !== 'all') { where.push('LOWER(file_format) = ?'); params.push(fileFormat); }
+
+      const wSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
+      const total = Number(db.prepare(`SELECT COUNT(*) AS cnt FROM resume_bank_items ${wSql}`).get(...params).cnt || 0);
+      const rows = db.prepare(`
+        SELECT id, candidate_name, phone_raw, phone_normalized, email_raw, email_normalized,
+               technology, skills_json, skills_text, source, source_ref, file_format,
+               original_filename, file_size_bytes, source_date, parse_method, parse_notes, status, created_at, updated_at
+        FROM resume_bank_items ${wSql}
+        ORDER BY ${orderCol} ${sortDir}, id DESC
+        LIMIT ? OFFSET ?
+      `).all(...params, perPage, (page - 1) * perPage).map((r) => {
+        let skills = [];
+        try { skills = JSON.parse(r.skills_json || '[]'); } catch {}
+        return { ...r, skills };
+      });
+      const techs = db.prepare("SELECT DISTINCT technology FROM resume_bank_items WHERE status = 'active' AND technology != '' ORDER BY LOWER(technology) ASC").all().map((x) => x.technology);
+      return sendJson(res, { items: rows, total, page, per_page: perPage, technologies: techs });
+    }
+
+    if (method === 'POST' && apiPath === '/user/resume-bank/upload') {
+      const form = await parseMultipartForm(req);
+      const files = form.files.filter((f) => f && f.buffer && f.buffer.length > 0);
+      if (files.length === 0) return sendJson(res, { error: 'Please select at least one PDF, Word (.doc/.docx), CSV, or TXT file.' }, 400);
+
+      let scanned = 0, added = 0, updated = 0, deduplicated = 0, failed = 0;
+      const errors = [];
+      for (const f of files) {
+        const ext = path.extname(String(f.originalname || '')).toLowerCase().replace(/^\./, '');
+        if (!['pdf', 'doc', 'docx', 'csv', 'txt'].includes(ext)) {
+          failed++;
+          errors.push(`${f.originalname}: unsupported format (.${ext})`);
+          continue;
+        }
+        try {
+          const r = await ingestResumeBuffer(db, f.buffer, f.originalname, {
+            source: ext === 'csv' ? 'csv' : 'upload',
+            source_ref: `Manual upload: ${f.originalname}`,
+            source_date: isoNow(),
+          });
+          scanned += r.scanned;
+          added += r.added;
+          updated += r.updated;
+          deduplicated += r.deduplicated;
+          failed += r.failed;
+        } catch (err) {
+          failed++;
+          errors.push(`${f.originalname}: ${err.message}`);
+        }
+      }
+      const now = isoNow();
+      db.prepare(`
+        INSERT INTO resume_bank_jobs (trigger_type, status, batch_size_used, items_scanned, items_added, items_updated, items_deduplicated, items_failed, log_summary, started_at, finished_at)
+        VALUES ('upload', 'completed', ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(files.length, scanned, added, updated, deduplicated, failed, `Uploaded ${files.length} file(s): +${added} added, ${updated} replaced, ${deduplicated} older duplicates skipped.`, now, now);
+      return sendJson(res, { ok: true, scanned, added, updated, deduplicated, failed, errors });
+    }
+
+    if (method === 'GET' && (m = apiPath.match(/^\/user\/resume-bank\/resumes\/(\d+)\/download$/))) {
+      const rec = db.prepare('SELECT * FROM resume_bank_items WHERE id = ? LIMIT 1').get(Number(m[1]));
+      if (!rec) return sendJson(res, { error: 'Resume not found.' }, 404);
+      const absPath = path.isAbsolute(rec.stored_path) ? rec.stored_path : path.join(ROOT_DIR, rec.stored_path || '');
+      if (!absPath.startsWith(RESUME_BANK_DIR) || !fs.existsSync(absPath)) {
+        return sendJson(res, { error: 'Stored resume file is missing on server.' }, 404);
+      }
+      const ext = String(rec.file_format || path.extname(rec.original_filename || '').slice(1)).toLowerCase();
+      const mime = ext === 'pdf' ? 'application/pdf'
+        : (ext === 'docx' ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+          : (ext === 'doc' ? 'application/msword'
+            : (ext === 'csv' ? 'text/csv; charset=utf-8' : 'text/plain; charset=utf-8')));
+      const safeDownload = String(rec.original_filename || rec.stored_filename || `resume.${ext || 'txt'}`).replace(/"/g, '');
+      res.writeHead(200, {
+        'Content-Type': mime,
+        'Content-Disposition': `attachment; filename="${safeDownload}"`,
+        'Cache-Control': 'private, no-store',
+      });
+      fs.createReadStream(absPath).pipe(res);
+      return;
+    }
+
+    if (method === 'DELETE' && (m = apiPath.match(/^\/user\/resume-bank\/resumes\/(\d+)$/))) {
+      const rec = db.prepare('SELECT * FROM resume_bank_items WHERE id = ? LIMIT 1').get(Number(m[1]));
+      if (rec) {
+        const absPath = path.isAbsolute(rec.stored_path) ? rec.stored_path : path.join(ROOT_DIR, rec.stored_path || '');
+        if (absPath.startsWith(RESUME_BANK_DIR) && fs.existsSync(absPath)) {
+          try { fs.unlinkSync(absPath); } catch {}
+        }
+        db.prepare('DELETE FROM resume_bank_items WHERE id = ?').run(Number(rec.id));
       }
       return sendJson(res, { ok: true });
     }

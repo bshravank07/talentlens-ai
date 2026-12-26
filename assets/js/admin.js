@@ -16,8 +16,12 @@ const ADMIN_TABS = [
 ];
 
 export function renderAdminPortal(container, currentUser, activeTab = 'dashboard') {
+  let collapsed = false;
+  try { collapsed = localStorage.getItem('talentlens_admin_sidebar_collapsed') === '1'; } catch {}
+
   const state = {
     tab: ADMIN_TABS.some((t) => t.id === activeTab) ? activeTab : 'dashboard',
+    collapsed,
     users: { search: '', role: '', status: '', page: 1, perPage: 10 },
     jds: { search: '', company: '', minExp: '', page: 1, perPage: 10 },
     resumes: { search: '', jdId: '', minMatch: '', page: 1, perPage: 10 },
@@ -25,25 +29,31 @@ export function renderAdminPortal(container, currentUser, activeTab = 'dashboard
 
   container.innerHTML = `
     <div class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col lg:flex-row gap-6">
-      <!-- Admin Sidebar -->
-      <aside class="lg:w-64 shrink-0">
-        <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-3 sticky top-20">
-          <div class="px-3 py-2.5 mb-2 border-b border-slate-100">
-            <span class="text-[10px] font-bold uppercase tracking-wider text-brand-600">Administrator Console</span>
-            <div class="font-display font-bold text-sm text-navy-900 mt-0.5 truncate">${esc(currentUser.full_name)}</div>
-            <div class="text-xs text-slate-500 truncate">${esc(currentUser.email)}</div>
+      <!-- Collapsible Admin Sidebar -->
+      <aside id="admin-sidebar" class="${state.collapsed ? 'lg:w-16' : 'lg:w-64'} shrink-0 transition-all duration-200">
+        <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-2.5 sticky top-20 flex flex-col gap-2">
+          <div id="admin-sidebar-header" class="flex items-center ${state.collapsed ? 'justify-center' : 'justify-between'} px-2 py-2 border-b border-slate-100">
+            <div class="admin-nav-meta ${state.collapsed ? 'hidden' : ''} min-w-0">
+              <span class="text-[10px] font-bold uppercase tracking-wider text-brand-600">Administrator Console</span>
+              <div class="font-display font-bold text-sm text-navy-900 mt-0.5 truncate">${esc(currentUser.full_name)}</div>
+              <div class="text-xs text-slate-500 truncate">${esc(currentUser.email)}</div>
+            </div>
+            <button type="button" id="btn-toggle-admin-sidebar" title="${state.collapsed ? 'Expand sidebar' : 'Collapse sidebar'}" aria-label="Toggle admin navigation sidebar" class="w-8 h-8 rounded-lg border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 flex items-center justify-center shrink-0 transition">
+              <svg id="admin-sidebar-chevron" class="w-4 h-4 transition-transform ${state.collapsed ? 'rotate-180' : ''}" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11 19l-7-7 7-7m8 14l-7-7 7-7"/></svg>
+            </button>
           </div>
-          <nav class="space-y-1" id="admin-sidebar-nav">
+          <nav class="space-y-1" id="admin-sidebar-nav" aria-label="Admin console navigation">
             ${ADMIN_TABS.map((t) => `
-              <button type="button" data-admin-tab="${t.id}" class="sidebar-link ${state.tab === t.id ? 'active' : ''}">
+              <button type="button" data-admin-tab="${t.id}" title="${esc(t.label)}" class="sidebar-link ${state.tab === t.id ? 'active' : ''} ${state.collapsed ? 'justify-center !px-2' : ''}">
                 <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="${t.icon}"/></svg>
-                <span>${esc(t.label)}</span>
+                <span class="admin-nav-label ${state.collapsed ? 'hidden' : ''} truncate">${esc(t.label)}</span>
               </button>
             `).join('')}
           </nav>
-          <div class="mt-3 pt-3 border-t border-slate-100 px-1">
-            <a href="#/user" class="flex items-center justify-center gap-1.5 w-full py-2 px-3 rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition">
-              Open User Screening Portal →
+          <div class="mt-2 pt-2 border-t border-slate-100 px-0.5">
+            <a href="#/user" id="admin-open-user-link" title="Open User Screening Portal" class="flex items-center justify-center gap-1.5 w-full py-2 ${state.collapsed ? 'px-2' : 'px-3'} rounded-xl text-xs font-semibold bg-slate-100 text-slate-700 hover:bg-slate-200 transition">
+              <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 7l5 5m0 0l-5 5m5-5H6"/></svg>
+              <span class="admin-nav-label ${state.collapsed ? 'hidden' : ''} truncate">Open User Portal</span>
             </a>
           </div>
         </div>
@@ -54,8 +64,35 @@ export function renderAdminPortal(container, currentUser, activeTab = 'dashboard
     </div>
   `;
 
+  const sidebarEl = container.querySelector('#admin-sidebar');
+  const headerEl = container.querySelector('#admin-sidebar-header');
+  const toggleBtn = container.querySelector('#btn-toggle-admin-sidebar');
+  const chevronEl = container.querySelector('#admin-sidebar-chevron');
+  const userLink = container.querySelector('#admin-open-user-link');
   const contentEl = container.querySelector('#admin-content');
   const navButtons = container.querySelectorAll('[data-admin-tab]');
+
+  function applyCollapseUi() {
+    sidebarEl.classList.toggle('lg:w-16', state.collapsed);
+    sidebarEl.classList.toggle('lg:w-64', !state.collapsed);
+    chevronEl.classList.toggle('rotate-180', state.collapsed);
+    toggleBtn.title = state.collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+    headerEl.classList.toggle('justify-center', state.collapsed);
+    headerEl.classList.toggle('justify-between', !state.collapsed);
+    container.querySelectorAll('.admin-nav-meta, .admin-nav-label').forEach((el) => el.classList.toggle('hidden', state.collapsed));
+    navButtons.forEach((b) => {
+      b.classList.toggle('justify-center', state.collapsed);
+      b.classList.toggle('!px-2', state.collapsed);
+    });
+    userLink.classList.toggle('px-2', state.collapsed);
+    userLink.classList.toggle('px-3', !state.collapsed);
+  }
+
+  toggleBtn.addEventListener('click', () => {
+    state.collapsed = !state.collapsed;
+    try { localStorage.setItem('talentlens_admin_sidebar_collapsed', state.collapsed ? '1' : '0'); } catch {}
+    applyCollapseUi();
+  });
 
   function switchTab(tabId) {
     state.tab = tabId;

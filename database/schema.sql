@@ -188,3 +188,85 @@ CREATE TABLE IF NOT EXISTS tender_categories (
 );
 
 CREATE INDEX IF NOT EXISTS idx_tender_categories_enabled ON tender_categories(is_enabled, sort_order);
+
+-- 10. Resume Bank — Encrypted Gmail / IMAP Ingestion Settings & Adaptive Batch State
+CREATE TABLE IF NOT EXISTS resume_bank_state (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    gmail_username TEXT NOT NULL DEFAULT '',
+    gmail_password_encrypted TEXT,                      -- AES-256-GCM encrypted (never returned raw)
+    gmail_password_masked TEXT,
+    imap_host TEXT NOT NULL DEFAULT 'imap.gmail.com',
+    imap_port INTEGER NOT NULL DEFAULT 993,
+    imap_folder TEXT NOT NULL DEFAULT 'INBOX',
+    auth_mode TEXT NOT NULL DEFAULT 'app_password',     -- 'app_password' | 'oauth'
+    initial_batch_size INTEGER NOT NULL DEFAULT 10,
+    current_batch_size INTEGER NOT NULL DEFAULT 10,
+    min_batch_size INTEGER NOT NULL DEFAULT 2,
+    concurrency INTEGER NOT NULL DEFAULT 1,
+    inter_item_delay_ms INTEGER NOT NULL DEFAULT 1200,
+    inter_batch_delay_ms INTEGER NOT NULL DEFAULT 5000,
+    worker_status TEXT NOT NULL DEFAULT 'idle',         -- 'idle' | 'running' | 'paused' | 'cooldown'
+    is_paused INTEGER NOT NULL DEFAULT 0 CHECK (is_paused IN (0, 1)),
+    cooldown_until TEXT,                                -- ISO timestamp (+4h on crash/5xx/timeout)
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT,
+    last_error_at TEXT,
+    last_backoff_reason TEXT,
+    last_sync_at TEXT,
+    last_uid_seen INTEGER NOT NULL DEFAULT 0,
+    active_job_id INTEGER,
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+-- 11. Resume Bank — Canonical Deduplicated Resumes (stored outside web root in storage/resume-bank/)
+CREATE TABLE IF NOT EXISTS resume_bank_items (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    candidate_name TEXT NOT NULL DEFAULT 'Unknown Candidate',
+    phone_raw TEXT NOT NULL DEFAULT '',
+    phone_normalized TEXT NOT NULL DEFAULT '',          -- digits (last 10 when >=10 digits)
+    email_raw TEXT NOT NULL DEFAULT '',
+    email_normalized TEXT NOT NULL DEFAULT '',          -- lowercase trimmed
+    technology TEXT NOT NULL DEFAULT '',                -- primary tech stack / domain
+    skills_json TEXT NOT NULL DEFAULT '[]',             -- JSON array of normalized skills
+    skills_text TEXT NOT NULL DEFAULT '',               -- comma-separated for search/sort
+    source TEXT NOT NULL DEFAULT 'gmail',               -- 'gmail' | 'upload' | 'csv'
+    source_ref TEXT NOT NULL DEFAULT '',                -- email subject/sender or upload filename
+    file_format TEXT NOT NULL DEFAULT '',               -- 'pdf' | 'docx' | 'doc' | 'csv' | 'txt' | 'email'
+    original_filename TEXT NOT NULL DEFAULT '',
+    stored_filename TEXT NOT NULL DEFAULT '',
+    stored_path TEXT NOT NULL DEFAULT '',
+    file_size_bytes INTEGER NOT NULL DEFAULT 0,
+    source_date TEXT NOT NULL,                          -- email/file date used for keep-latest dedup
+    parse_method TEXT NOT NULL DEFAULT 'heuristic',     -- 'gemini' | 'heuristic' | 'csv'
+    parse_notes TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',              -- 'active' | 'archived'
+    replaced_by_id INTEGER,
+    created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_rb_status_date ON resume_bank_items(status, source_date DESC);
+CREATE INDEX IF NOT EXISTS idx_rb_email_norm ON resume_bank_items(email_normalized);
+CREATE INDEX IF NOT EXISTS idx_rb_phone_norm ON resume_bank_items(phone_normalized);
+CREATE INDEX IF NOT EXISTS idx_rb_tech ON resume_bank_items(technology);
+CREATE INDEX IF NOT EXISTS idx_rb_source ON resume_bank_items(source);
+
+-- 12. Resume Bank — Sync Jobs / Worker Audit Log
+CREATE TABLE IF NOT EXISTS resume_bank_jobs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    trigger_type TEXT NOT NULL DEFAULT 'manual',        -- 'manual' | 'daemon' | 'cron' | 'upload'
+    status TEXT NOT NULL DEFAULT 'running',             -- 'running' | 'completed' | 'paused' | 'failed' | 'cooldown'
+    batch_size_used INTEGER NOT NULL DEFAULT 10,
+    items_scanned INTEGER NOT NULL DEFAULT 0,
+    items_added INTEGER NOT NULL DEFAULT 0,
+    items_updated INTEGER NOT NULL DEFAULT 0,
+    items_deduplicated INTEGER NOT NULL DEFAULT 0,
+    items_failed INTEGER NOT NULL DEFAULT 0,
+    backoff_applied INTEGER NOT NULL DEFAULT 0 CHECK (backoff_applied IN (0, 1)),
+    error_message TEXT,
+    log_summary TEXT,
+    started_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+    finished_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_rb_jobs_started ON resume_bank_jobs(started_at DESC);

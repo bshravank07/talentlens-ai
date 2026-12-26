@@ -4,11 +4,23 @@ import {
   openFullInsightDrawer, downloadCsv, openBlockingAlert, openLimitationsModal, mapRuntimeErrorAlert,
 } from './ui.js';
 import { getLimits, loadLimitationsConfig, validateClientFiles } from '../../config/limitations.js';
+import { renderResumeBankView } from './resumeBank.js?v=20261226c';
+
+const USER_TABS = [
+  { id: 'screening', label: 'Resume Screening', hash: '#/user', icon: 'M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z' },
+  { id: 'edit', label: 'Resume Edit', hash: '#/user/edit', icon: 'M11 5H6a2 2 0 00-2 2v11a2 2 0 002 2h11a2 2 0 002-2v-5m-1.414-9.414a2 2 0 112.828 2.828L11.828 15H9v-2.828l8.586-8.586z' },
+  { id: 'tenders', label: 'Tenders', hash: '#/user/tenders', icon: 'M19 21V5a2 2 0 00-2-2H7a2 2 0 00-2 2v16m14 0h2m-2 0h-5m-9 0H3m2 0h5M9 7h1m-1 4h1m4-4h1m-1 4h1m-5 10v-5a1 1 0 011-1h2a1 1 0 011 1v5m-4 0h4' },
+  { id: 'resume-bank', label: 'Resume Bank', hash: '#/user/resume-bank', icon: 'M4 7v10c0 2.21 3.582 4 8 4s8-1.79 8-4V7M4 7c0 2.21 3.582 4 8 4s8-1.79 8-4M4 7c0-2.21 3.582-4 8-4s8 1.79 8 4m0 5c0 2.21-3.582 4-8 4s-8-1.79-8-4' },
+];
 
 export function renderUserPortal(container, currentUser, activeTab = 'screening') {
-  const validTabs = ['screening', 'edit', 'tenders'];
+  const validTabs = USER_TABS.map((t) => t.id);
+  let collapsed = false;
+  try { collapsed = localStorage.getItem('talentlens_user_sidebar_collapsed') === '1'; } catch {}
+
   const state = {
     tab: validTabs.includes(activeTab) ? activeTab : 'screening',
+    collapsed,
     jdFile: null,
     screenResumes: [],
     screenViolation: null, // persistent inline alert when upload guard triggers
@@ -18,49 +30,97 @@ export function renderUserPortal(container, currentUser, activeTab = 'screening'
   };
 
   container.innerHTML = `
-    <div class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 space-y-6">
-      <!-- User Portal Header & Mode Switcher -->
-      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-4 sm:p-5 flex flex-wrap items-center justify-between gap-4">
-        <div>
-          <div class="flex items-center gap-2">
-            <span class="px-2 py-0.5 rounded-md text-[10px] font-bold uppercase tracking-wider bg-brand-50 text-brand-700 border border-brand-100">Recruiter Workspace</span>
-            <span class="text-xs text-slate-400">Signed in as ${esc(currentUser.full_name)}</span>
+    <div class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6 flex flex-col lg:flex-row gap-6">
+      <!-- Collapsible Left Navigation Panel (Sidebar) -->
+      <aside id="user-sidebar" class="${state.collapsed ? 'lg:w-16' : 'lg:w-64'} shrink-0 transition-all duration-200">
+        <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-2.5 sticky top-20 flex flex-col gap-2">
+          <div class="flex items-center ${state.collapsed ? 'justify-center' : 'justify-between'} px-2 py-2 border-b border-slate-100">
+            <div class="${state.collapsed ? 'hidden' : ''} min-w-0">
+              <span class="text-[10px] font-bold uppercase tracking-wider text-brand-600">Recruiter Workspace</span>
+              <div class="font-display font-bold text-sm text-navy-900 mt-0.5 truncate">${esc(currentUser.full_name)}</div>
+            </div>
+            <button type="button" id="btn-toggle-user-sidebar" title="${state.collapsed ? 'Expand sidebar' : 'Collapse sidebar'}" aria-label="Toggle navigation sidebar" class="w-8 h-8 rounded-lg border border-slate-200 bg-slate-50 text-slate-600 hover:bg-slate-100 flex items-center justify-center shrink-0 transition">
+              <svg id="user-sidebar-chevron" class="w-4 h-4 transition-transform ${state.collapsed ? 'rotate-180' : ''}" fill="none" stroke="currentColor" stroke-width="2.2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M11 19l-7-7 7-7m8 14l-7-7 7-7"/></svg>
+            </button>
           </div>
-          <h1 class="font-display font-extrabold text-xl sm:text-2xl text-navy-900 mt-1">TalentLens AI User Portal</h1>
-        </div>
-        <div class="flex flex-wrap items-center gap-2.5">
-          <button type="button" id="btn-user-limitations" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-amber-300 bg-amber-50 text-amber-900 text-xs font-semibold hover:bg-amber-100 transition">
-            <svg class="w-4 h-4 text-amber-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M12 2a10 10 0 100 20 10 10 0 000-20z"/></svg>
-            <span>Known Limitations</span>
-          </button>
-          <div class="inline-flex rounded-xl bg-slate-100 p-1 border border-slate-200/70">
-            <button type="button" data-user-tab="screening" class="px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition">Resume Screening</button>
-            <button type="button" data-user-tab="edit" class="px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition">Resume Edit</button>
-            <button type="button" data-user-tab="tenders" class="px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold transition">Tenders</button>
-          </div>
-        </div>
-      </div>
 
-      <div id="user-portal-body"></div>
+          <nav class="space-y-1" id="user-sidebar-nav" aria-label="User portal navigation">
+            ${USER_TABS.map((t) => `
+              <button type="button" data-user-tab="${t.id}" title="${esc(t.label)}" class="sidebar-link ${state.tab === t.id ? 'active' : ''} ${state.collapsed ? 'justify-center !px-2' : ''}">
+                <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="${t.icon}"/></svg>
+                <span class="user-nav-label ${state.collapsed ? 'hidden' : ''} truncate">${esc(t.label)}</span>
+              </button>
+            `).join('')}
+          </nav>
+
+          <div class="pt-2 border-t border-slate-100">
+            <button type="button" id="btn-user-limitations" title="Known Limitations" class="w-full flex items-center ${state.collapsed ? 'justify-center px-2' : 'gap-2 px-3'} py-2 rounded-xl border border-amber-200 bg-amber-50 text-amber-900 text-xs font-semibold hover:bg-amber-100 transition">
+              <svg class="w-4 h-4 text-amber-600 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 16h-1v-4h-1m1-4h.01M12 2a10 10 0 100 20 10 10 0 000-20z"/></svg>
+              <span class="user-nav-label ${state.collapsed ? 'hidden' : ''}">Known Limitations</span>
+            </button>
+          </div>
+        </div>
+      </aside>
+
+      <!-- Main Workspace Panel -->
+      <section class="flex-1 min-w-0 space-y-5">
+        <div id="user-portal-body"></div>
+      </section>
     </div>
   `;
 
+  const sidebarEl = container.querySelector('#user-sidebar');
+  const toggleBtn = container.querySelector('#btn-toggle-user-sidebar');
+  const chevronEl = container.querySelector('#user-sidebar-chevron');
   const bodyEl = container.querySelector('#user-portal-body');
   const tabBtns = container.querySelectorAll('[data-user-tab]');
   container.querySelector('#btn-user-limitations').addEventListener('click', () => openLimitationsModal(getLimits()));
 
-  function switchTab(tab) {
-    state.tab = tab;
+  function applyCollapseUi() {
+    sidebarEl.classList.toggle('lg:w-16', state.collapsed);
+    sidebarEl.classList.toggle('lg:w-64', !state.collapsed);
+    chevronEl.classList.toggle('rotate-180', state.collapsed);
+    toggleBtn.title = state.collapsed ? 'Expand sidebar' : 'Collapse sidebar';
+    container.querySelectorAll('.user-nav-label').forEach((el) => el.classList.toggle('hidden', state.collapsed));
     tabBtns.forEach((b) => {
-      const active = b.dataset.userTab === tab;
-      b.className = active
-        ? 'px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold bg-white text-brand-700 shadow-sm transition'
-        : 'px-4 py-2 rounded-lg text-xs sm:text-sm font-semibold text-slate-600 hover:text-navy-900 transition';
+      b.classList.toggle('justify-center', state.collapsed);
+      b.classList.toggle('!px-2', state.collapsed);
     });
-    if (tab === 'screening') renderScreeningView();
-    else if (tab === 'edit') renderResumeEditView();
-    else renderTendersView();
+    const hdr = sidebarEl.querySelector('.border-b');
+    if (hdr) {
+      hdr.classList.toggle('justify-center', state.collapsed);
+      hdr.classList.toggle('justify-between', !state.collapsed);
+      const info = hdr.querySelector('div');
+      if (info) info.classList.toggle('hidden', state.collapsed);
+    }
+    const limBtn = container.querySelector('#btn-user-limitations');
+    if (limBtn) {
+      limBtn.classList.toggle('justify-center', state.collapsed);
+      limBtn.classList.toggle('px-2', state.collapsed);
+      limBtn.classList.toggle('px-3', !state.collapsed);
+    }
   }
+
+  toggleBtn.addEventListener('click', () => {
+    state.collapsed = !state.collapsed;
+    try { localStorage.setItem('talentlens_user_sidebar_collapsed', state.collapsed ? '1' : '0'); } catch {}
+    applyCollapseUi();
+  });
+
+  function switchTab(tab, pushHash = false) {
+    state.tab = validTabs.includes(tab) ? tab : 'screening';
+    tabBtns.forEach((b) => b.classList.toggle('active', b.dataset.userTab === state.tab));
+    if (pushHash) {
+      const target = USER_TABS.find((t) => t.id === state.tab)?.hash || '#/user';
+      if (location.hash !== target) history.replaceState(null, '', target);
+    }
+    if (state.tab === 'screening') renderScreeningView();
+    else if (state.tab === 'edit') renderResumeEditView();
+    else if (state.tab === 'tenders') renderTendersView();
+    else renderResumeBankView(bodyEl);
+  }
+
+  tabBtns.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.userTab, true)));
 
   function renderTendersView() {
     bodyEl.innerHTML = `
@@ -78,8 +138,6 @@ export function renderUserPortal(container, currentUser, activeTab = 'screening'
       </div>
     `;
   }
-
-  tabBtns.forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.userTab)));
 
   // =========================================================================
   // 1. RESUME SCREENING
