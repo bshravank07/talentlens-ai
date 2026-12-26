@@ -19,6 +19,8 @@ export function renderResumeBankView(container) {
     sort_dir: 'desc',
     page: 1,
     per_page: 15,
+    jobsPage: 1,
+    jobsPerPage: 5,
     credsOpen: false,
     workerState: null,
   };
@@ -197,9 +199,20 @@ export function renderResumeBankView(container) {
       </div>
 
       <!-- Recent Background Sync Jobs -->
-      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm p-4">
-        <h3 class="font-display font-bold text-sm text-navy-900 mb-2">Recent Sync Jobs &amp; Adaptive Backoff Log</h3>
-        <div id="rb-jobs-list" class="space-y-1.5 text-xs text-slate-600">Loading job history...</div>
+      <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+        <div class="px-4 pt-4 pb-2 flex flex-wrap items-center justify-between gap-2">
+          <h3 class="font-display font-bold text-sm text-navy-900">Recent Sync Jobs &amp; Adaptive Backoff Log</h3>
+          <label class="inline-flex items-center gap-1.5 text-xs text-slate-600">
+            <span>Rows:</span>
+            <select id="rb-jobs-per-page" class="px-2 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700">
+              <option value="5" selected>5</option>
+              <option value="10">10</option>
+              <option value="25">25</option>
+            </select>
+          </label>
+        </div>
+        <div id="rb-jobs-list" class="px-4 pb-3 space-y-1.5 text-xs text-slate-600">Loading job history...</div>
+        <div id="rb-jobs-pagination"></div>
       </div>
     </div>
   `;
@@ -247,6 +260,50 @@ export function renderResumeBankView(container) {
   const bodyEl = container.querySelector('#rb-table-body');
   const pagEl = container.querySelector('#rb-pagination');
   const jobsEl = container.querySelector('#rb-jobs-list');
+  const jobsPagEl = container.querySelector('#rb-jobs-pagination');
+  const jobsPerPageSel = container.querySelector('#rb-jobs-per-page');
+  let cachedJobs = [];
+
+  function renderJobsList() {
+    const total = cachedJobs.length;
+    if (!total) {
+      jobsEl.innerHTML = '<div class="text-slate-400">No sync jobs recorded yet.</div>';
+      jobsPagEl.innerHTML = '';
+      return;
+    }
+    const totalPages = Math.max(1, Math.ceil(total / state.jobsPerPage));
+    if (state.jobsPage > totalPages) state.jobsPage = totalPages;
+    const start = (state.jobsPage - 1) * state.jobsPerPage;
+    const slice = cachedJobs.slice(start, start + state.jobsPerPage);
+
+    jobsEl.innerHTML = slice.map((j) => `
+      <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-100">
+        <div>
+          <span class="font-semibold text-navy-900">#${j.id}</span>
+          <span class="ml-1.5 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold uppercase">${esc(j.trigger_type)}</span>
+          <span class="ml-1.5 px-1.5 py-0.5 rounded ${j.status === 'completed' ? 'bg-emerald-100 text-emerald-800' : (j.status === 'cooldown' ? 'bg-rose-100 text-rose-800' : 'bg-blue-100 text-blue-800')} text-[10px] font-bold uppercase">${esc(j.status)}</span>
+          <span class="ml-2 text-slate-600">${esc(j.log_summary || j.error_message || 'In progress...')}</span>
+        </div>
+        <span class="text-[11px] text-slate-400">${esc(formatDateTime(j.started_at))}</span>
+      </div>
+    `).join('');
+
+    jobsPagEl.innerHTML = renderPagination({ page: state.jobsPage, perPage: state.jobsPerPage, total });
+    jobsPagEl.querySelectorAll('button[data-page]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const target = Number(btn.dataset.page);
+        if (!target || target < 1 || target > totalPages || target === state.jobsPage) return;
+        state.jobsPage = target;
+        renderJobsList();
+      });
+    });
+  }
+
+  jobsPerPageSel.addEventListener('change', () => {
+    state.jobsPerPage = Number(jobsPerPageSel.value) || 5;
+    state.jobsPage = 1;
+    renderJobsList();
+  });
   const techSel = container.querySelector('#rb-filter-tech');
 
   const COLS = [
@@ -458,22 +515,8 @@ export function renderResumeBankView(container) {
       }
       lastSeenActiveCount = curCount;
 
-      const jobs = ws.recent_jobs || [];
-      if (!jobs.length) {
-        jobsEl.innerHTML = '<div class="text-slate-400">No sync jobs recorded yet.</div>';
-      } else {
-        jobsEl.innerHTML = jobs.map((j) => `
-          <div class="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-xl bg-slate-50 border border-slate-100">
-            <div>
-              <span class="font-semibold text-navy-900">#${j.id}</span>
-              <span class="ml-1.5 px-1.5 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold uppercase">${esc(j.trigger_type)}</span>
-              <span class="ml-1.5 px-1.5 py-0.5 rounded ${j.status === 'completed' ? 'bg-emerald-100 text-emerald-800' : (j.status === 'cooldown' ? 'bg-rose-100 text-rose-800' : 'bg-blue-100 text-blue-800')} text-[10px] font-bold uppercase">${esc(j.status)}</span>
-              <span class="ml-2 text-slate-600">${esc(j.log_summary || j.error_message || 'In progress...')}</span>
-            </div>
-            <span class="text-[11px] text-slate-400">${esc(formatDateTime(j.started_at))}</span>
-          </div>
-        `).join('');
-      }
+      cachedJobs = ws.recent_jobs || [];
+      renderJobsList();
     } catch (err) {
       statusEl.innerHTML = `<div class="text-rose-700">Failed to load worker state: ${esc(err.message)}</div>`;
     }

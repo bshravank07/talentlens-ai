@@ -1289,7 +1289,7 @@ try {
                 $inCooldown = $cooldownTs && $cooldownTs > $nowMs;
                 $activeCnt = (int)$db->query("SELECT COUNT(*) FROM resume_bank_items WHERE status = 'active'")->fetchColumn();
                 $archCnt = (int)$db->query("SELECT COUNT(*) FROM resume_bank_items WHERE status = 'archived'")->fetchColumn();
-                $jobs = $db->query('SELECT * FROM resume_bank_jobs ORDER BY id DESC LIMIT 10')->fetchAll();
+                $jobs = $db->query('SELECT * FROM resume_bank_jobs ORDER BY id DESC LIMIT 100')->fetchAll();
                 return [
                     'gmail_username' => (string)($r['gmail_username'] ?? ''),
                     'has_password' => !empty($r['gmail_password_encrypted']),

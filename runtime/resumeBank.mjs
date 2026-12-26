@@ -114,7 +114,7 @@ export function getPublicResumeBankState(db) {
   const inCooldown = Number.isFinite(cooldownMs) && cooldownMs > nowMs;
   const activeCount = Number(db.prepare("SELECT COUNT(*) AS cnt FROM resume_bank_items WHERE status = 'active'").get().cnt || 0);
   const archivedCount = Number(db.prepare("SELECT COUNT(*) AS cnt FROM resume_bank_items WHERE status = 'archived'").get().cnt || 0);
-  const recentJobs = db.prepare('SELECT * FROM resume_bank_jobs ORDER BY id DESC LIMIT 10').all();
+  const recentJobs = db.prepare('SELECT * FROM resume_bank_jobs ORDER BY id DESC LIMIT 100').all();
 
   return {
     gmail_username: r.gmail_username || '',
