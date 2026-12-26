@@ -1,7 +1,7 @@
 import { apiRequest, setStoredToken } from './api.js?v=20261226';
 import { esc, showToast, openLimitationsModal } from './ui.js?v=20261226';
 import { getLimits, loadLimitationsConfig } from '../../config/limitations.js?v=20261226';
-import { renderAdminPortal } from './admin.js?v=20261226';
+import { renderAdminPortal } from './admin.js?v=20261226b';
 import { renderUserPortal } from './user.js?v=20261226';
 
 const appRoot = document.getElementById('app-root');

@@ -58,6 +58,66 @@ try {
         ]);
     }
 
+    // Ensure admin-managed tender portal & category tables exist and are seeded idempotently
+    $ensureTenderTaxonomy = static function (PDO $db): void {
+        $db->exec("
+            CREATE TABLE IF NOT EXISTS tender_portals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                domain TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                label TEXT NOT NULL,
+                short_label TEXT NOT NULL DEFAULT '',
+                base_url TEXT NOT NULL DEFAULT '',
+                is_enabled INTEGER NOT NULL DEFAULT 1 CHECK (is_enabled IN (0, 1)),
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+            CREATE TABLE IF NOT EXISTS tender_categories (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+                description TEXT NOT NULL DEFAULT '',
+                is_enabled INTEGER NOT NULL DEFAULT 1 CHECK (is_enabled IN (0, 1)),
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+                updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+            );
+        ");
+        $now = gmdate('Y-m-d\TH:i:s\Z');
+        if ((int)$db->query('SELECT COUNT(*) FROM tender_portals')->fetchColumn() === 0) {
+            $seedPortals = [
+                ['tender.apeprocurement.gov.in', 'AP eProcurement', 'AP eProc', 'https://tender.apeprocurement.gov.in', 1],
+                ['etender.apgenco.gov.in', 'APGENCO eTender', 'APGENCO', 'https://etender.apgenco.gov.in', 2],
+                ['tender.telangana.gov.in', 'Telangana Tender', 'TS Tender', 'https://tender.telangana.gov.in', 3],
+                ['eprocurement.telangana.gov.in', 'Telangana eProc', 'TS eProc', 'https://eprocurement.telangana.gov.in', 4],
+            ];
+            $ins = $db->prepare('INSERT OR IGNORE INTO tender_portals (domain, label, short_label, base_url, is_enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?)');
+            foreach ($seedPortals as $p) {
+                $ins->execute([$p[0], $p[1], $p[2], $p[3], $p[4], $now, $now]);
+            }
+        }
+        if ((int)$db->query('SELECT COUNT(*) FROM tender_categories')->fetchColumn() === 0) {
+            $seedCats = [
+                ['Manpower', 'Manpower supply and outsourcing tenders', 1],
+                ['IT Services', 'IT services, support, and managed services', 2],
+                ['Software Development', 'Application and software development projects', 3],
+                ['Staff Augmentation', 'Technical staffing and resource augmentation', 4],
+                ['Facility Management', 'IT & office facility management services', 5],
+                ['ERP / Cloud / Networking', 'ERP implementation, cloud, and networking infrastructure', 6],
+            ];
+            $ins = $db->prepare('INSERT OR IGNORE INTO tender_categories (name, description, is_enabled, sort_order, created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?)');
+            foreach ($seedCats as $c) {
+                $ins->execute([$c[0], $c[1], $c[2], $now, $now]);
+            }
+        }
+    };
+
+    if ($method === 'GET' && $path === '/config/tender-options') {
+        $ensureTenderTaxonomy($pdo);
+        $portals = $pdo->query('SELECT id, domain, label, short_label, base_url, sort_order FROM tender_portals WHERE is_enabled = 1 ORDER BY sort_order ASC, label ASC')->fetchAll();
+        $categories = $pdo->query('SELECT id, name, description, sort_order FROM tender_categories WHERE is_enabled = 1 ORDER BY sort_order ASC, name ASC')->fetchAll();
+        Response::json(['ok' => true, 'portals' => $portals, 'categories' => $categories]);
+    }
+
     // -------------------------------------------------------------------------
     // AUTHENTICATION ENDPOINTS
     // -------------------------------------------------------------------------
@@ -642,6 +702,157 @@ try {
                 }
             }
             Response::json(['ok' => true, 'limits' => Limitations::get($pdo)]);
+        }
+
+        // ---- Tender Portals Management ----
+        if ($path === '/admin/tender-portals' || preg_match('#^/admin/tender-portals/(\d+)$#', $path)) {
+            $ensureTenderTaxonomy($pdo);
+        }
+
+        if ($method === 'GET' && $path === '/admin/tender-portals') {
+            $items = $pdo->query('SELECT * FROM tender_portals ORDER BY sort_order ASC, id ASC')->fetchAll();
+            foreach ($items as &$row) {
+                $row['id'] = (int)$row['id'];
+                $row['is_enabled'] = (int)$row['is_enabled'];
+                $row['sort_order'] = (int)$row['sort_order'];
+            }
+            unset($row);
+            Response::json(['items' => $items]);
+        }
+
+        if ($method === 'POST' && $path === '/admin/tender-portals') {
+            $b = Response::readJsonBody();
+            $domain = strtolower(trim((string)($b['domain'] ?? '')));
+            $domain = preg_replace('#^https?://#i', '', $domain) ?? $domain;
+            $domain = rtrim(explode('/', $domain)[0], '/');
+            $label = trim((string)($b['label'] ?? ''));
+            $shortLabel = trim((string)($b['short_label'] ?? '')) ?: $label;
+            $baseUrl = trim((string)($b['base_url'] ?? ''));
+            if ($baseUrl === '' && $domain !== '') {
+                $baseUrl = 'https://' . $domain;
+            }
+            $isEnabled = isset($b['is_enabled']) ? ((int)$b['is_enabled'] ? 1 : 0) : 1;
+            $sortOrder = isset($b['sort_order']) && is_numeric($b['sort_order']) ? (int)$b['sort_order'] : 0;
+
+            if ($domain === '' || $label === '') {
+                Response::json(['error' => 'Portal domain and display label are required.'], 400);
+            }
+            $dup = $pdo->prepare('SELECT id FROM tender_portals WHERE domain = ? LIMIT 1');
+            $dup->execute([$domain]);
+            if ($dup->fetch()) {
+                Response::json(['error' => 'A portal with this domain already exists.'], 409);
+            }
+            $now = gmdate('Y-m-d\TH:i:s\Z');
+            $pdo->prepare('INSERT INTO tender_portals (domain, label, short_label, base_url, is_enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+                ->execute([$domain, $label, $shortLabel, $baseUrl, $isEnabled, $sortOrder, $now, $now]);
+            Response::json(['ok' => true, 'id' => (int)$pdo->lastInsertId()], 201);
+        }
+
+        if ($method === 'PUT' && preg_match('#^/admin/tender-portals/(\d+)$#', $path, $m)) {
+            $id = (int)$m[1];
+            $existing = $pdo->prepare('SELECT * FROM tender_portals WHERE id = ? LIMIT 1');
+            $existing->execute([$id]);
+            $row = $existing->fetch();
+            if (!$row) {
+                Response::json(['error' => 'Tender portal not found.'], 404);
+            }
+            $b = Response::readJsonBody();
+            $domain = array_key_exists('domain', $b) ? strtolower(trim((string)$b['domain'])) : (string)$row['domain'];
+            $domain = preg_replace('#^https?://#i', '', $domain) ?? $domain;
+            $domain = rtrim(explode('/', $domain)[0], '/');
+            $label = array_key_exists('label', $b) ? trim((string)$b['label']) : (string)$row['label'];
+            $shortLabel = array_key_exists('short_label', $b) ? (trim((string)$b['short_label']) ?: $label) : (string)$row['short_label'];
+            $baseUrl = array_key_exists('base_url', $b) ? trim((string)$b['base_url']) : (string)$row['base_url'];
+            $isEnabled = array_key_exists('is_enabled', $b) ? ((int)$b['is_enabled'] ? 1 : 0) : (int)$row['is_enabled'];
+            $sortOrder = array_key_exists('sort_order', $b) && is_numeric($b['sort_order']) ? (int)$b['sort_order'] : (int)$row['sort_order'];
+
+            if ($domain === '' || $label === '') {
+                Response::json(['error' => 'Portal domain and display label are required.'], 400);
+            }
+            $dup = $pdo->prepare('SELECT id FROM tender_portals WHERE domain = ? AND id != ? LIMIT 1');
+            $dup->execute([$domain, $id]);
+            if ($dup->fetch()) {
+                Response::json(['error' => 'Another portal already uses this domain.'], 409);
+            }
+            $now = gmdate('Y-m-d\TH:i:s\Z');
+            $pdo->prepare('UPDATE tender_portals SET domain = ?, label = ?, short_label = ?, base_url = ?, is_enabled = ?, sort_order = ?, updated_at = ? WHERE id = ?')
+                ->execute([$domain, $label, $shortLabel, $baseUrl, $isEnabled, $sortOrder, $now, $id]);
+            Response::json(['ok' => true]);
+        }
+
+        if ($method === 'DELETE' && preg_match('#^/admin/tender-portals/(\d+)$#', $path, $m)) {
+            $pdo->prepare('DELETE FROM tender_portals WHERE id = ?')->execute([(int)$m[1]]);
+            Response::json(['ok' => true]);
+        }
+
+        // ---- Tender Categories Management ----
+        if ($path === '/admin/tender-categories' || preg_match('#^/admin/tender-categories/(\d+)$#', $path)) {
+            $ensureTenderTaxonomy($pdo);
+        }
+
+        if ($method === 'GET' && $path === '/admin/tender-categories') {
+            $items = $pdo->query('SELECT * FROM tender_categories ORDER BY sort_order ASC, id ASC')->fetchAll();
+            foreach ($items as &$row) {
+                $row['id'] = (int)$row['id'];
+                $row['is_enabled'] = (int)$row['is_enabled'];
+                $row['sort_order'] = (int)$row['sort_order'];
+            }
+            unset($row);
+            Response::json(['items' => $items]);
+        }
+
+        if ($method === 'POST' && $path === '/admin/tender-categories') {
+            $b = Response::readJsonBody();
+            $name = trim((string)($b['name'] ?? ''));
+            $description = trim((string)($b['description'] ?? ''));
+            $isEnabled = isset($b['is_enabled']) ? ((int)$b['is_enabled'] ? 1 : 0) : 1;
+            $sortOrder = isset($b['sort_order']) && is_numeric($b['sort_order']) ? (int)$b['sort_order'] : 0;
+
+            if ($name === '') {
+                Response::json(['error' => 'Category name is required.'], 400);
+            }
+            $dup = $pdo->prepare('SELECT id FROM tender_categories WHERE name = ? LIMIT 1');
+            $dup->execute([$name]);
+            if ($dup->fetch()) {
+                Response::json(['error' => 'A category with this name already exists.'], 409);
+            }
+            $now = gmdate('Y-m-d\TH:i:s\Z');
+            $pdo->prepare('INSERT INTO tender_categories (name, description, is_enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+                ->execute([$name, $description, $isEnabled, $sortOrder, $now, $now]);
+            Response::json(['ok' => true, 'id' => (int)$pdo->lastInsertId()], 201);
+        }
+
+        if ($method === 'PUT' && preg_match('#^/admin/tender-categories/(\d+)$#', $path, $m)) {
+            $id = (int)$m[1];
+            $existing = $pdo->prepare('SELECT * FROM tender_categories WHERE id = ? LIMIT 1');
+            $existing->execute([$id]);
+            $row = $existing->fetch();
+            if (!$row) {
+                Response::json(['error' => 'Tender category not found.'], 404);
+            }
+            $b = Response::readJsonBody();
+            $name = array_key_exists('name', $b) ? trim((string)$b['name']) : (string)$row['name'];
+            $description = array_key_exists('description', $b) ? trim((string)$b['description']) : (string)$row['description'];
+            $isEnabled = array_key_exists('is_enabled', $b) ? ((int)$b['is_enabled'] ? 1 : 0) : (int)$row['is_enabled'];
+            $sortOrder = array_key_exists('sort_order', $b) && is_numeric($b['sort_order']) ? (int)$b['sort_order'] : (int)$row['sort_order'];
+
+            if ($name === '') {
+                Response::json(['error' => 'Category name is required.'], 400);
+            }
+            $dup = $pdo->prepare('SELECT id FROM tender_categories WHERE name = ? AND id != ? LIMIT 1');
+            $dup->execute([$name, $id]);
+            if ($dup->fetch()) {
+                Response::json(['error' => 'Another category already uses this name.'], 409);
+            }
+            $now = gmdate('Y-m-d\TH:i:s\Z');
+            $pdo->prepare('UPDATE tender_categories SET name = ?, description = ?, is_enabled = ?, sort_order = ?, updated_at = ? WHERE id = ?')
+                ->execute([$name, $description, $isEnabled, $sortOrder, $now, $id]);
+            Response::json(['ok' => true]);
+        }
+
+        if ($method === 'DELETE' && preg_match('#^/admin/tender-categories/(\d+)$#', $path, $m)) {
+            $pdo->prepare('DELETE FROM tender_categories WHERE id = ?')->execute([(int)$m[1]]);
+            Response::json(['ok' => true]);
         }
 
         Response::json(['error' => 'Admin endpoint not found.'], 404);

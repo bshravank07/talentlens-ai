@@ -464,6 +464,235 @@ function crawl_ts_gateway_php(array $portal, array $crawlerCfg): array {
     }
 }
 
+function is_safe_external_url_php(string $rawUrl): bool {
+    $parts = parse_url(trim($rawUrl));
+    if (!$parts || empty($parts['scheme']) || empty($parts['host'])) return false;
+    $scheme = strtolower((string)$parts['scheme']);
+    if ($scheme !== 'http' && $scheme !== 'https') return false;
+    $host = strtolower((string)$parts['host']);
+    if ($host === 'localhost' || $host === '::1' || str_ends_with($host, '.local')) return false;
+    if (filter_var($host, FILTER_VALIDATE_IP)) {
+        if (!filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+function get_effective_portals_php(): array {
+    $base = get_portal_registry();
+    $baseMap = [];
+    foreach ($base as $p) {
+        $baseMap[strtolower($p['id'])] = $p;
+    }
+
+    $rows = [];
+    try {
+        $apiSrcDir = dirname(__DIR__, 2) . '/api/src';
+        if (is_file($apiSrcDir . '/Config.php')) {
+            require_once $apiSrcDir . '/Config.php';
+            $talentDbPath = \TalentLens\Config::dbPath();
+            if (is_file($talentDbPath) && is_readable($talentDbPath)) {
+                $pdo = new PDO('sqlite:' . $talentDbPath, null, null, [
+                    PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
+                    PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
+                ]);
+                $pdo->exec('PRAGMA query_only = ON;');
+                $pdo->exec('PRAGMA busy_timeout = 3000;');
+                $exists = $pdo->query("SELECT name FROM sqlite_master WHERE type='table' AND name='tender_portals'")->fetchColumn();
+                if ($exists) {
+                    $rows = $pdo->query('SELECT domain, label, short_label, base_url, is_enabled, sort_order FROM tender_portals ORDER BY sort_order ASC, id ASC')->fetchAll();
+                }
+            }
+        }
+    } catch (Throwable $e) {
+        return $base;
+    }
+
+    if (!$rows) return $base;
+
+    $effective = [];
+    $seen = [];
+    foreach ($rows as $r) {
+        $domain = strtolower(trim((string)($r['domain'] ?? '')));
+        if ($domain === '' || isset($seen[$domain])) continue;
+        $seen[$domain] = true;
+        if ((int)($r['is_enabled'] ?? 1) !== 1) continue;
+
+        if (isset($baseMap[$domain])) {
+            $p = $baseMap[$domain];
+            $p['name'] = (string)($r['label'] ?: $p['name']);
+            $p['baseUrl'] = (string)($r['base_url'] ?: $p['baseUrl']);
+            $effective[] = $p;
+        } else {
+            $label = trim((string)($r['label'] ?? $domain)) ?: $domain;
+            $baseUrl = trim((string)($r['base_url'] ?? '')) ?: "https://{$domain}";
+            $effective[] = [
+                'id' => $domain,
+                'name' => $label,
+                'baseUrl' => $baseUrl,
+                'defaultDepartment' => $label,
+                'defaultOrganization' => $label,
+                'type' => 'generic',
+            ];
+        }
+    }
+    return $effective;
+}
+
+function resolve_abs_url_php(string $href, string $baseUrl): string {
+    $h = trim($href);
+    if ($h === '' || str_starts_with($h, '#') || stripos($h, 'javascript:') === 0 || stripos($h, 'mailto:') === 0) {
+        return '';
+    }
+    if (preg_match('#^https?://#i', $h)) return $h;
+    $p = parse_url($baseUrl);
+    if (!$p || empty($p['scheme']) || empty($p['host'])) return $baseUrl;
+    $origin = $p['scheme'] . '://' . $p['host'] . (!empty($p['port']) ? ':' . $p['port'] : '');
+    if (str_starts_with($h, '//')) return $p['scheme'] . ':' . $h;
+    if (str_starts_with($h, '/')) return $origin . $h;
+    $dir = isset($p['path']) ? rtrim(dirname($p['path']), '/') : '';
+    return $origin . ($dir !== '' ? $dir . '/' : '/') . $h;
+}
+
+function crawl_generic_html_php(array $portal, array $crawlerCfg): array {
+    $start = microtime(true);
+    $warnings = [];
+    $rawTenders = [];
+    $seenTitles = [];
+    $targetUrl = trim((string)($portal['baseUrl'] ?? ('https://' . $portal['id'])));
+
+    if (!is_safe_external_url_php($targetUrl)) {
+        return [
+            'status' => 'error',
+            'mode' => 'generic-http',
+            'httpStatus' => null,
+            'foundCount' => 0,
+            'rawTenders' => [],
+            'durationMs' => (int)round((microtime(true) - $start) * 1000),
+            'warnings' => $warnings,
+            'error' => "Blocked unsafe or invalid portal URL: {$targetUrl}",
+        ];
+    }
+
+    $resp = curl_request($targetUrl, [
+        'timeout' => (int)($crawlerCfg['timeoutMs'] ?? 25000) / 1000,
+        'insecure' => !empty($crawlerCfg['allowInsecureTls']),
+    ]);
+
+    if (empty($resp['ok'])) {
+        return [
+            'status' => 'error',
+            'mode' => 'generic-http',
+            'httpStatus' => $resp['status'] ?? null,
+            'foundCount' => 0,
+            'rawTenders' => [],
+            'durationMs' => (int)round((microtime(true) - $start) * 1000),
+            'warnings' => $warnings,
+            'error' => (string)($resp['error'] ?? "Failed fetching {$targetUrl}"),
+        ];
+    }
+
+    $html = (string)($resp['body'] ?? '');
+    $httpStatus = (int)($resp['status'] ?? 200);
+    $tenderKw = '/\b(tender|nit|rfp|rfq|eoi|bid|procurement|quotation|proposal|e-?tender|corrigendum|empanelment|manpower|software|cloud|erp|it\s+services?|staffing|outsourcing)\b|\.pdf(\?|$)/i';
+    $dateRx = '/\b(\d{1,2}[-\/]\d{1,2}[-\/]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4})\b/i';
+    $idRx = '/\b([A-Z]{2,8}[-\/][A-Z0-9\/-]{3,28}|\d{5,10})\b/';
+
+    $pushCandidate = function (string $title, string $href, array $extra = []) use (&$rawTenders, &$seenTitles, $portal, $targetUrl, $idRx): void {
+        $cleanTitle = trim((string)preg_replace('/\s+/', ' ', html_entity_decode(strip_tags($title), ENT_QUOTES | ENT_HTML5, 'UTF-8')));
+        if (strlen($cleanTitle) < 18 || strlen($cleanTitle) > 500) return;
+        $key = strtolower(substr($cleanTitle, 0, 140));
+        if (isset($seenTitles[$key])) return;
+        $seenTitles[$key] = true;
+
+        $tenderId = $extra['tender_id'] ?? (preg_match($idRx, $cleanTitle, $im) ? $im[1] : null);
+        $rawTenders[] = [
+            'tender_id' => $tenderId,
+            'reference_no' => $extra['reference_no'] ?? null,
+            'title' => $cleanTitle,
+            'description' => $extra['description'] ?? $cleanTitle,
+            'department' => $extra['department'] ?? ($portal['defaultDepartment'] ?? $portal['name']),
+            'organization' => $portal['defaultOrganization'] ?? $portal['name'],
+            'published_date' => $extra['published_date'] ?? null,
+            'closing_date' => $extra['closing_date'] ?? null,
+            'estimated_value' => $extra['estimated_value'] ?? null,
+            'source_url' => resolve_abs_url_php($href, $targetUrl) ?: $targetUrl,
+            'raw_payload' => [
+                'adapter' => 'generic-html',
+                'portal' => $portal['id'],
+                'sourceUrl' => $targetUrl,
+            ],
+        ];
+    };
+
+    libxml_use_internal_errors(true);
+    $dom = new DOMDocument();
+    @$dom->loadHTML('<?xml encoding="utf-8" ?>' . $html);
+    libxml_clear_errors();
+    $xpath = new DOMXPath($dom);
+
+    // Pass 1: HTML table rows
+    foreach ($xpath->query('//tr') ?: [] as $tr) {
+        $tds = $xpath->query('.//td', $tr);
+        if (!$tds || $tds->length < 2) continue;
+        $texts = [];
+        $href = $targetUrl;
+        foreach ($tds as $td) {
+            $t = trim((string)preg_replace('/\s+/', ' ', $td->textContent ?? ''));
+            if ($t !== '') $texts[] = $t;
+            if ($href === $targetUrl) {
+                $a = $xpath->query('.//a[@href]', $td);
+                if ($a && $a->length > 0) {
+                    $href = (string)$a->item(0)->getAttribute('href');
+                }
+            }
+        }
+        $joined = implode(' | ', $texts);
+        if (!preg_match($tenderKw, $joined) && stripos($href, '.pdf') === false) continue;
+        $longest = '';
+        foreach ($texts as $t) {
+            if (strlen($t) > strlen($longest)) $longest = $t;
+        }
+        preg_match_all($dateRx, $joined, $dm);
+        $dates = $dm[1] ?? [];
+        $pushCandidate($longest, $href, [
+            'description' => substr($joined, 0, 1000),
+            'published_date' => $dates[0] ?? null,
+            'closing_date' => $dates[1] ?? ($dates[0] ?? null),
+        ]);
+        if (count($rawTenders) >= 60) break;
+    }
+
+    // Pass 2: Fallback anchor link scan
+    if (count($rawTenders) < 5) {
+        foreach ($xpath->query('//a[@href]') ?: [] as $a) {
+            $href = (string)$a->getAttribute('href');
+            $text = trim((string)preg_replace('/\s+/', ' ', $a->textContent ?? ''));
+            if (!preg_match($tenderKw, $text) && !preg_match($tenderKw, $href)) continue;
+            $pushCandidate($text, $href);
+            if (count($rawTenders) >= 60) break;
+        }
+    }
+
+    if (count($rawTenders) === 0) {
+        $warnings[] = "Fetched {$targetUrl} (HTTP {$httpStatus}), but no tender table rows or tender/RFP/PDF links were detected (the site may require login or client-side JS rendering).";
+    } else {
+        $warnings[] = 'Dynamic HTML adapter extracted ' . count($rawTenders) . " candidate row(s) from {$targetUrl}.";
+    }
+
+    return [
+        'status' => count($rawTenders) > 0 ? 'ok' : 'warning',
+        'mode' => 'generic-http',
+        'httpStatus' => $httpStatus,
+        'foundCount' => count($rawTenders),
+        'rawTenders' => $rawTenders,
+        'durationMs' => (int)round((microtime(true) - $start) * 1000),
+        'warnings' => $warnings,
+        'error' => null,
+    ];
+}
+
 function run_full_crawl(TenderRepository $repo, array $cfg, string $triggerType = 'manual', int $maxPagesOverride = 0): array {
     $lockPath = dirname($cfg['dbPath']) . '/crawl.lock';
     $lockHandle = @fopen($lockPath, 'c+');
@@ -474,7 +703,7 @@ function run_full_crawl(TenderRepository $repo, array $cfg, string $triggerType 
 
     try {
         $runId = $repo->createCrawlRun($triggerType);
-        $portals = get_portal_registry();
+        $portals = get_effective_portals_php();
         $llmCallsUsed = 0;
 
         $totalFound = 0;
@@ -491,8 +720,10 @@ function run_full_crawl(TenderRepository $repo, array $cfg, string $triggerType 
                     $res = crawl_vupadhi_php($portal, $cfg['crawler'], $maxPagesOverride);
                 } elseif ($portal['type'] === 'apgenco') {
                     $res = crawl_apgenco_php($portal, $cfg['crawler']);
-                } else {
+                } elseif ($portal['type'] === 'ts_gateway') {
                     $res = crawl_ts_gateway_php($portal, $cfg['crawler']);
+                } else {
+                    $res = crawl_generic_html_php($portal, $cfg['crawler']);
                 }
 
                 $pRelevant = 0;

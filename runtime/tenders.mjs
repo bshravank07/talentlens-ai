@@ -1377,6 +1377,229 @@ async function crawlTsGatewayNode(portal) {
   }
 }
 
+function isSafeExternalUrlNode(rawUrl) {
+  let u;
+  try {
+    u = new URL(String(rawUrl || '').trim());
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase();
+  if (!host || host === 'localhost' || host === '::1' || host.endsWith('.local')) return false;
+  if (/^(127\.|10\.|0\.|169\.254\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/.test(host)) return false;
+  return true;
+}
+
+function getEffectivePortalsNode() {
+  const baseMap = new Map(PORTALS.map((p) => [p.id.toLowerCase(), p]));
+  let rows = [];
+  try {
+    const mainDb = getDb();
+    const hasTable = mainDb.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='tender_portals'").get();
+    if (hasTable) {
+      rows = mainDb.prepare('SELECT domain, label, short_label, base_url, is_enabled, sort_order FROM tender_portals ORDER BY sort_order ASC, id ASC').all();
+    }
+  } catch {
+    return [...PORTALS];
+  }
+
+  if (!rows.length) return [...PORTALS];
+
+  const effective = [];
+  const seen = new Set();
+  for (const r of rows) {
+    const domain = String(r.domain || '').trim().toLowerCase();
+    if (!domain || seen.has(domain)) continue;
+    seen.add(domain);
+    if (Number(r.is_enabled) !== 1) continue; // respect admin disabling a built-in or custom portal
+
+    const builtIn = baseMap.get(domain);
+    if (builtIn) {
+      effective.push({
+        ...builtIn,
+        name: String(r.label || builtIn.name),
+        baseUrl: String(r.base_url || builtIn.baseUrl),
+      });
+    } else {
+      const baseUrl = String(r.base_url || `https://${domain}`).trim();
+      effective.push({
+        id: domain,
+        name: String(r.label || domain),
+        baseUrl,
+        defaultDepartment: String(r.label || domain),
+        defaultOrganization: String(r.label || domain),
+        type: 'generic',
+      });
+    }
+  }
+
+  return effective;
+}
+
+function stripTagsClean(html) {
+  return decodeHtmlEntities(String(html || '').replace(/<script[\s\S]*?<\/script>/gi, ' ').replace(/<style[\s\S]*?<\/style>/gi, ' ').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+}
+
+function resolveAbsUrl(href, baseUrl) {
+  const h = String(href || '').trim();
+  if (!h || h.startsWith('#') || /^javascript:/i.test(h) || /^mailto:/i.test(h)) return '';
+  try {
+    return new URL(h, baseUrl).toString();
+  } catch {
+    return '';
+  }
+}
+
+async function crawlGenericHtmlNode(portal, crawlerCfg = {}) {
+  const started = Date.now();
+  const warnings = [];
+  const rawTenders = [];
+  const seenTitles = new Set();
+  const targetUrl = String(portal.baseUrl || `https://${portal.id}`).trim();
+
+  if (!isSafeExternalUrlNode(targetUrl)) {
+    return {
+      status: 'error',
+      mode: 'generic-http',
+      httpStatus: null,
+      foundCount: 0,
+      rawTenders: [],
+      durationMs: Date.now() - started,
+      warnings,
+      error: `Blocked unsafe or invalid portal URL: ${targetUrl}`,
+    };
+  }
+
+  const timeoutMs = Number(crawlerCfg.timeoutMs || 25000);
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let html = '';
+  let httpStatus = null;
+
+  try {
+    const resp = await fetch(targetUrl, {
+      method: 'GET',
+      redirect: 'follow',
+      signal: controller.signal,
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'Accept-Language': 'en-IN,en;q=0.9',
+      },
+    });
+    httpStatus = resp.status;
+    if (!resp.ok) {
+      return {
+        status: 'error',
+        mode: 'generic-http',
+        httpStatus,
+        foundCount: 0,
+        rawTenders: [],
+        durationMs: Date.now() - started,
+        warnings,
+        error: `HTTP ${httpStatus} while fetching ${targetUrl}`,
+      };
+    }
+    html = await resp.text();
+  } catch (err) {
+    return {
+      status: 'error',
+      mode: 'generic-http',
+      httpStatus,
+      foundCount: 0,
+      rawTenders: [],
+      durationMs: Date.now() - started,
+      warnings,
+      error: err.name === 'AbortError' ? `Timeout fetching ${targetUrl}` : err.message,
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+
+  const TENDER_KW = /\b(tender|nit|rfp|rfq|eoi|bid|procurement|quotation|proposal|e-?tender|corrigendum|empanelment|manpower|software|cloud|erp|it\s+services?|staffing|outsourcing)\b|\.pdf(\?|$)/i;
+  const DATE_RX = /\b(\d{1,2}[-/]\d{1,2}[-/]\d{2,4}|\d{4}-\d{2}-\d{2}|\d{1,2}\s+(?:jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\s+\d{4})\b/i;
+  const ID_RX = /\b([A-Z]{2,8}[-/][A-Z0-9/-]{3,28}|\d{5,10})\b/;
+
+  const pushCandidate = (title, href, extra = {}) => {
+    const cleanTitle = stripTagsClean(title);
+    if (cleanTitle.length < 18 || cleanTitle.length > 500) return;
+    const key = cleanTitle.toLowerCase().slice(0, 140);
+    if (seenTitles.has(key)) return;
+    seenTitles.add(key);
+
+    const idMatch = cleanTitle.match(ID_RX);
+    rawTenders.push({
+      tender_id: extra.tender_id || (idMatch ? idMatch[1] : null),
+      reference_no: extra.reference_no || null,
+      title: cleanTitle,
+      description: extra.description || cleanTitle,
+      department: extra.department || portal.defaultDepartment || portal.name,
+      organization: portal.defaultOrganization || portal.name,
+      published_date: extra.published_date || null,
+      closing_date: extra.closing_date || null,
+      estimated_value: extra.estimated_value || null,
+      source_url: resolveAbsUrl(href, targetUrl) || targetUrl,
+      raw_payload: {
+        adapter: 'generic-html',
+        portal: portal.id,
+        sourceUrl: targetUrl,
+        ...(extra.raw || {}),
+      },
+    });
+  };
+
+  // Pass 1: Extract tender-like rows from HTML tables
+  const rowMatches = html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi);
+  for (const rm of rowMatches) {
+    const rowHtml = rm[1];
+    const cells = [...rowHtml.matchAll(/<td\b[^>]*>([\s\S]*?)<\/td>/gi)].map((m) => m[1]);
+    if (cells.length < 2) continue;
+    const texts = cells.map(stripTagsClean).filter(Boolean);
+    const joined = texts.join(' | ');
+    if (!TENDER_KW.test(joined) && !/\.pdf(\?|$)/i.test(rowHtml)) continue;
+    const longest = texts.reduce((a, b) => (b.length > a.length ? b : a), '');
+    const hrefMatch = rowHtml.match(/<a\b[^>]*href=["']([^"']+)["']/i);
+    const dates = joined.match(new RegExp(DATE_RX.source, 'gi')) || [];
+    pushCandidate(longest, hrefMatch ? hrefMatch[1] : targetUrl, {
+      description: joined.slice(0, 1000),
+      published_date: dates[0] || null,
+      closing_date: dates[1] || dates[0] || null,
+      raw: { cells: texts.slice(0, 10) },
+    });
+    if (rawTenders.length >= 60) break;
+  }
+
+  // Pass 2: Fallback scan of anchor links for tender/RFP/NIT/PDF entries
+  if (rawTenders.length < 5) {
+    const linkMatches = html.matchAll(/<a\b[^>]*href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi);
+    for (const lm of linkMatches) {
+      const href = lm[1];
+      const text = stripTagsClean(lm[2]);
+      if (!TENDER_KW.test(text) && !TENDER_KW.test(href)) continue;
+      pushCandidate(text, href);
+      if (rawTenders.length >= 60) break;
+    }
+  }
+
+  if (rawTenders.length === 0) {
+    warnings.push(`Fetched ${targetUrl} (HTTP ${httpStatus}), but no tender table rows or tender/RFP/PDF links were detected (the site may require login or client-side JS rendering).`);
+  } else {
+    warnings.push(`Dynamic HTML adapter extracted ${rawTenders.length} candidate row(s) from ${targetUrl}.`);
+  }
+
+  return {
+    status: rawTenders.length > 0 ? 'ok' : 'warning',
+    mode: 'generic-http',
+    httpStatus,
+    foundCount: rawTenders.length,
+    rawTenders,
+    durationMs: Date.now() - started,
+    warnings,
+    error: null,
+  };
+}
+
 let crawlInProgress = false;
 
 export async function runFullCrawl(triggerType = 'manual', maxPagesOverride = 0) {
@@ -1400,13 +1623,15 @@ export async function runFullCrawl(triggerType = 'manual', maxPagesOverride = 0)
     let okPortals = 0;
     const portalResults = [];
     const llmCounter = { used: 0 };
+    const activePortals = getEffectivePortalsNode();
 
-    for (const portal of PORTALS) {
+    for (const portal of activePortals) {
       try {
         let res;
         if (portal.type === 'vupadhi') res = await crawlVupadhiNode(portal, cfg.crawler, maxPagesOverride);
         else if (portal.type === 'apgenco') res = await crawlApgencoNode(portal, cfg.crawler);
-        else res = await crawlTsGatewayNode(portal);
+        else if (portal.type === 'ts_gateway') res = await crawlTsGatewayNode(portal);
+        else res = await crawlGenericHtmlNode(portal, cfg.crawler);
 
         let pRelevant = 0;
         let pAdded = 0;

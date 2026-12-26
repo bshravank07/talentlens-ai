@@ -11,6 +11,8 @@ const ADMIN_TABS = [
   { id: 'llm', label: 'LLM Provider & Keys', icon: 'M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z' },
   { id: 'jds', label: 'Uploaded JDs', icon: 'M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z' },
   { id: 'resumes', label: 'Uploaded Resumes & Insights', icon: 'M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2m-3 7h3m-3 4h3m-6-4h.01M9 16h.01' },
+  { id: 'tender-portals', label: 'Tender Portals', icon: 'M3 15a4 4 0 004 4h9a5 5 0 10-.1-9.999 5.002 5.002 0 10-9.78 2.096A4.001 4.001 0 003 15z' },
+  { id: 'tender-categories', label: 'Tender Categories', icon: 'M7 7h.01M7 3h5c.512 0 1.024.195 1.414.586l7 7a2 2 0 010 2.828l-7 7a2 2 0 01-2.828 0l-7-7A1.994 1.994 0 013 12V7a4 4 0 014-4z' },
 ];
 
 export function renderAdminPortal(container, currentUser, activeTab = 'dashboard') {
@@ -63,6 +65,8 @@ export function renderAdminPortal(container, currentUser, activeTab = 'dashboard
     else if (tabId === 'llm') loadLlmProviders();
     else if (tabId === 'jds') loadJds();
     else if (tabId === 'resumes') loadResumes();
+    else if (tabId === 'tender-portals') loadTenderPortals();
+    else if (tabId === 'tender-categories') loadTenderCategories();
   }
 
   navButtons.forEach((btn) => btn.addEventListener('click', () => switchTab(btn.dataset.adminTab)));
@@ -981,6 +985,293 @@ export function renderAdminPortal(container, currentUser, activeTab = 'dashboard
       openFullInsightDrawer(payload);
     } catch (err) {
       showToast(err.message, 'error');
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. TENDER PORTALS (controls "All Portals" dropdown in User Portal -> Tenders)
+  // -------------------------------------------------------------------------
+  async function loadTenderPortals() {
+    contentEl.innerHTML = `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-sm text-slate-500"><span class="spinner spinner-dark mr-2"></span>Loading Tender Portals...</div>`;
+    try {
+      const { items } = await apiRequest('/admin/tender-portals');
+      contentEl.innerHTML = `
+        <div class="space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 class="font-display font-extrabold text-2xl text-navy-900">Tender Portals</h1>
+              <p class="text-sm text-slate-500">Add, edit, enable/disable, or remove portals shown in the <strong>All Portals</strong> dropdown. Newly added active websites are automatically crawled on <strong>Sync Now</strong> and scheduled runs using the dynamic HTML adapter.</p>
+            </div>
+            <button type="button" id="btn-add-portal" class="px-4 py-2 rounded-xl bg-brand-600 text-white text-xs sm:text-sm font-semibold hover:bg-brand-700 shadow-sm transition">
+              + Add Portal
+            </button>
+          </div>
+
+          <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+            <div class="overflow-x-auto">
+              <table class="data-table w-full text-sm">
+                <thead>
+                  <tr>
+                    <th class="text-left">Order</th>
+                    <th class="text-left">Display Label</th>
+                    <th class="text-left">Short Badge</th>
+                    <th class="text-left">Domain</th>
+                    <th class="text-left">Status</th>
+                    <th class="text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${items.length ? items.map((p) => `
+                    <tr>
+                      <td class="text-slate-500 font-mono text-xs">${esc(p.sort_order)}</td>
+                      <td>
+                        <div class="font-semibold text-navy-900">${esc(p.label)}</div>
+                        ${p.base_url ? `<a href="${esc(p.base_url)}" target="_blank" rel="noopener noreferrer" class="text-[11px] text-brand-600 hover:underline">${esc(p.base_url)}</a>` : ''}
+                      </td>
+                      <td><span class="px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700">${esc(p.short_label || p.label)}</span></td>
+                      <td class="font-mono text-xs text-slate-600">${esc(p.domain)}</td>
+                      <td>
+                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold ${p.is_enabled ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-slate-100 text-slate-500 border border-slate-200'}">
+                          ${p.is_enabled ? 'Active' : 'Disabled'}
+                        </span>
+                      </td>
+                      <td class="text-right whitespace-nowrap space-x-1">
+                        <button type="button" data-tp-edit="${p.id}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Edit</button>
+                        <button type="button" data-tp-toggle="${p.id}" data-tp-next="${p.is_enabled ? 0 : 1}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">${p.is_enabled ? 'Disable' : 'Enable'}</button>
+                        <button type="button" data-tp-del="${p.id}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100">Delete</button>
+                      </td>
+                    </tr>
+                  `).join('') : `<tr><td colspan="6" class="text-center py-8 text-slate-400">No tender portals configured. Click "+ Add Portal" to add one.</td></tr>`}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const openPortalModal = (existing = null) => {
+        openModal({
+          title: existing ? 'Edit Tender Portal' : 'Add Tender Portal',
+          body: `
+            <form id="form-tender-portal" class="space-y-4">
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Portal Domain *</label>
+                <input name="domain" required value="${esc(existing?.domain || '')}" placeholder="e.g. tender.apeprocurement.gov.in" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm font-mono focus:ring-2 focus:ring-brand-500 outline-none" />
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Display Label *</label>
+                  <input name="label" required value="${esc(existing?.label || '')}" placeholder="e.g. AP eProcurement" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-brand-500 outline-none" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Short Badge Label</label>
+                  <input name="short_label" value="${esc(existing?.short_label || '')}" placeholder="e.g. AP eProc" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-brand-500 outline-none" />
+                </div>
+              </div>
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div class="sm:col-span-2">
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Base URL</label>
+                  <input name="base_url" value="${esc(existing?.base_url || '')}" placeholder="https://tender.apeprocurement.gov.in" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-brand-500 outline-none" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Sort Order</label>
+                  <input name="sort_order" type="number" value="${esc(existing?.sort_order ?? items.length + 1)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-brand-500 outline-none" />
+                </div>
+              </div>
+              <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input name="is_enabled" type="checkbox" ${!existing || existing.is_enabled ? 'checked' : ''} class="rounded border-slate-300" />
+                <span>Show in Tenders "All Portals" dropdown</span>
+              </label>
+              <div class="flex justify-end gap-2 pt-2">
+                <button type="button" data-close-modal class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50">Cancel</button>
+                <button type="submit" class="px-4 py-2 rounded-xl bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700">${existing ? 'Save Changes' : 'Add Portal'}</button>
+              </div>
+            </form>
+          `,
+          onMount: (root) => {
+            root.querySelector('#form-tender-portal').addEventListener('submit', async (e) => {
+              e.preventDefault();
+              const fd = new FormData(e.target);
+              const payload = {
+                domain: fd.get('domain'),
+                label: fd.get('label'),
+                short_label: fd.get('short_label'),
+                base_url: fd.get('base_url'),
+                sort_order: Number(fd.get('sort_order') || 0),
+                is_enabled: e.target.is_enabled.checked ? 1 : 0,
+              };
+              try {
+                if (existing) await apiRequest(`/admin/tender-portals/${existing.id}`, { method: 'PUT', body: payload });
+                else await apiRequest('/admin/tender-portals', { method: 'POST', body: payload });
+                closeModal();
+                showToast(existing ? 'Tender portal updated.' : 'Tender portal added.', 'success');
+                loadTenderPortals();
+              } catch (err) { showToast(err.message, 'error'); }
+            });
+          },
+        });
+      };
+
+      contentEl.querySelector('#btn-add-portal').addEventListener('click', () => openPortalModal(null));
+      contentEl.querySelectorAll('[data-tp-edit]').forEach((b) => {
+        b.addEventListener('click', () => openPortalModal(items.find((x) => x.id === Number(b.dataset.tpEdit))));
+      });
+      contentEl.querySelectorAll('[data-tp-toggle]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          try {
+            await apiRequest(`/admin/tender-portals/${b.dataset.tpToggle}`, { method: 'PUT', body: { is_enabled: Number(b.dataset.tpNext) } });
+            showToast('Portal status updated.', 'success');
+            loadTenderPortals();
+          } catch (err) { showToast(err.message, 'error'); }
+        });
+      });
+      contentEl.querySelectorAll('[data-tp-del]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          if (!confirm('Remove this tender portal from the dropdown?')) return;
+          try {
+            await apiRequest(`/admin/tender-portals/${b.dataset.tpDel}`, { method: 'DELETE' });
+            showToast('Tender portal deleted.', 'success');
+            loadTenderPortals();
+          } catch (err) { showToast(err.message, 'error'); }
+        });
+      });
+    } catch (e) {
+      contentEl.innerHTML = `<div class="bg-rose-50 border border-rose-200 text-rose-700 rounded-xl p-4 text-sm">${esc(e.message)}</div>`;
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 7. TENDER CATEGORIES (controls "All Categories" dropdown in User Portal -> Tenders)
+  // -------------------------------------------------------------------------
+  async function loadTenderCategories() {
+    contentEl.innerHTML = `<div class="bg-white rounded-2xl border border-slate-200 p-10 text-center text-sm text-slate-500"><span class="spinner spinner-dark mr-2"></span>Loading Tender Categories...</div>`;
+    try {
+      const { items } = await apiRequest('/admin/tender-categories');
+      contentEl.innerHTML = `
+        <div class="space-y-5">
+          <div class="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h1 class="font-display font-extrabold text-2xl text-navy-900">Tender Categories</h1>
+              <p class="text-sm text-slate-500">Add, edit, enable/disable, or remove categories shown in the <strong>All Categories</strong> dropdown inside Tenders.</p>
+            </div>
+            <button type="button" id="btn-add-category" class="px-4 py-2 rounded-xl bg-brand-600 text-white text-xs sm:text-sm font-semibold hover:bg-brand-700 shadow-sm transition">
+              + Add Category
+            </button>
+          </div>
+
+          <div class="bg-white rounded-2xl border border-slate-200/80 shadow-sm overflow-hidden">
+            <div class="overflow-x-auto">
+              <table class="data-table w-full text-sm">
+                <thead>
+                  <tr>
+                    <th class="text-left">Order</th>
+                    <th class="text-left">Category Name</th>
+                    <th class="text-left">Description</th>
+                    <th class="text-left">Status</th>
+                    <th class="text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  ${items.length ? items.map((c) => `
+                    <tr>
+                      <td class="text-slate-500 font-mono text-xs">${esc(c.sort_order)}</td>
+                      <td class="font-semibold text-navy-900">${esc(c.name)}</td>
+                      <td class="text-xs text-slate-600">${esc(c.description || '—')}</td>
+                      <td>
+                        <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-semibold ${c.is_enabled ? 'bg-emerald-50 text-emerald-700 border border-emerald-200' : 'bg-slate-100 text-slate-500 border border-slate-200'}">
+                          ${c.is_enabled ? 'Active' : 'Disabled'}
+                        </span>
+                      </td>
+                      <td class="text-right whitespace-nowrap space-x-1">
+                        <button type="button" data-tc-edit="${c.id}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">Edit</button>
+                        <button type="button" data-tc-toggle="${c.id}" data-tc-next="${c.is_enabled ? 0 : 1}" class="px-2.5 py-1 rounded-lg border border-slate-200 bg-white text-xs font-semibold text-slate-700 hover:bg-slate-50">${c.is_enabled ? 'Disable' : 'Enable'}</button>
+                        <button type="button" data-tc-del="${c.id}" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-rose-50 text-xs font-semibold text-rose-700 hover:bg-rose-100">Delete</button>
+                      </td>
+                    </tr>
+                  `).join('') : `<tr><td colspan="5" class="text-center py-8 text-slate-400">No tender categories configured. Click "+ Add Category" to add one.</td></tr>`}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+      `;
+
+      const openCategoryModal = (existing = null) => {
+        openModal({
+          title: existing ? 'Edit Tender Category' : 'Add Tender Category',
+          body: `
+            <form id="form-tender-category" class="space-y-4">
+              <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div class="sm:col-span-2">
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Category Name *</label>
+                  <input name="name" required value="${esc(existing?.name || '')}" placeholder="e.g. Cybersecurity" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-brand-500 outline-none" />
+                </div>
+                <div>
+                  <label class="block text-xs font-semibold text-slate-600 mb-1">Sort Order</label>
+                  <input name="sort_order" type="number" value="${esc(existing?.sort_order ?? items.length + 1)}" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-brand-500 outline-none" />
+                </div>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-600 mb-1">Description</label>
+                <input name="description" value="${esc(existing?.description || '')}" placeholder="Short note about this category" class="w-full px-3 py-2 rounded-xl border border-slate-300 text-sm focus:ring-2 focus:ring-brand-500 outline-none" />
+              </div>
+              <label class="inline-flex items-center gap-2 text-xs font-medium text-slate-700">
+                <input name="is_enabled" type="checkbox" ${!existing || existing.is_enabled ? 'checked' : ''} class="rounded border-slate-300" />
+                <span>Show in Tenders "All Categories" dropdown</span>
+              </label>
+              <div class="flex justify-end gap-2 pt-2">
+                <button type="button" data-close-modal class="px-4 py-2 rounded-xl border border-slate-200 text-xs font-semibold text-slate-600 hover:bg-slate-50">Cancel</button>
+                <button type="submit" class="px-4 py-2 rounded-xl bg-brand-600 text-white text-xs font-semibold hover:bg-brand-700">${existing ? 'Save Changes' : 'Add Category'}</button>
+              </div>
+            </form>
+          `,
+          onMount: (root) => {
+            root.querySelector('#form-tender-category').addEventListener('submit', async (e) => {
+              e.preventDefault();
+              const fd = new FormData(e.target);
+              const payload = {
+                name: fd.get('name'),
+                description: fd.get('description'),
+                sort_order: Number(fd.get('sort_order') || 0),
+                is_enabled: e.target.is_enabled.checked ? 1 : 0,
+              };
+              try {
+                if (existing) await apiRequest(`/admin/tender-categories/${existing.id}`, { method: 'PUT', body: payload });
+                else await apiRequest('/admin/tender-categories', { method: 'POST', body: payload });
+                closeModal();
+                showToast(existing ? 'Tender category updated.' : 'Tender category added.', 'success');
+                loadTenderCategories();
+              } catch (err) { showToast(err.message, 'error'); }
+            });
+          },
+        });
+      };
+
+      contentEl.querySelector('#btn-add-category').addEventListener('click', () => openCategoryModal(null));
+      contentEl.querySelectorAll('[data-tc-edit]').forEach((b) => {
+        b.addEventListener('click', () => openCategoryModal(items.find((x) => x.id === Number(b.dataset.tcEdit))));
+      });
+      contentEl.querySelectorAll('[data-tc-toggle]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          try {
+            await apiRequest(`/admin/tender-categories/${b.dataset.tcToggle}`, { method: 'PUT', body: { is_enabled: Number(b.dataset.tcNext) } });
+            showToast('Category status updated.', 'success');
+            loadTenderCategories();
+          } catch (err) { showToast(err.message, 'error'); }
+        });
+      });
+      contentEl.querySelectorAll('[data-tc-del]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          if (!confirm('Remove this tender category from the dropdown?')) return;
+          try {
+            await apiRequest(`/admin/tender-categories/${b.dataset.tcDel}`, { method: 'DELETE' });
+            showToast('Tender category deleted.', 'success');
+            loadTenderCategories();
+          } catch (err) { showToast(err.message, 'error'); }
+        });
+      });
+    } catch (e) {
+      contentEl.innerHTML = `<div class="bg-rose-50 border border-rose-200 text-rose-700 rounded-xl p-4 text-sm">${esc(e.message)}</div>`;
     }
   }
 

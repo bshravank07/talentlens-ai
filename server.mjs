@@ -233,6 +233,59 @@ async function handleApi(req, res, urlObj) {
     });
   }
 
+  function ensureTenderTaxonomy() {
+    db.exec(`
+      CREATE TABLE IF NOT EXISTS tender_portals (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        domain TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        label TEXT NOT NULL,
+        short_label TEXT NOT NULL DEFAULT '',
+        base_url TEXT NOT NULL DEFAULT '',
+        is_enabled INTEGER NOT NULL DEFAULT 1 CHECK (is_enabled IN (0, 1)),
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+      );
+      CREATE TABLE IF NOT EXISTS tender_categories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+        description TEXT NOT NULL DEFAULT '',
+        is_enabled INTEGER NOT NULL DEFAULT 1 CHECK (is_enabled IN (0, 1)),
+        sort_order INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now')),
+        updated_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))
+      );
+    `);
+    const now = isoNow();
+    if (Number(db.prepare('SELECT COUNT(*) AS cnt FROM tender_portals').get().cnt || 0) === 0) {
+      const ins = db.prepare('INSERT OR IGNORE INTO tender_portals (domain, label, short_label, base_url, is_enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?)');
+      for (const [domain, label, shortLabel, baseUrl, sortOrder] of [
+        ['tender.apeprocurement.gov.in', 'AP eProcurement', 'AP eProc', 'https://tender.apeprocurement.gov.in', 1],
+        ['etender.apgenco.gov.in', 'APGENCO eTender', 'APGENCO', 'https://etender.apgenco.gov.in', 2],
+        ['tender.telangana.gov.in', 'Telangana Tender', 'TS Tender', 'https://tender.telangana.gov.in', 3],
+        ['eprocurement.telangana.gov.in', 'Telangana eProc', 'TS eProc', 'https://eprocurement.telangana.gov.in', 4],
+      ]) ins.run(domain, label, shortLabel, baseUrl, sortOrder, now, now);
+    }
+    if (Number(db.prepare('SELECT COUNT(*) AS cnt FROM tender_categories').get().cnt || 0) === 0) {
+      const ins = db.prepare('INSERT OR IGNORE INTO tender_categories (name, description, is_enabled, sort_order, created_at, updated_at) VALUES (?, ?, 1, ?, ?, ?)');
+      for (const [name, desc, sortOrder] of [
+        ['Manpower', 'Manpower supply and outsourcing tenders', 1],
+        ['IT Services', 'IT services, support, and managed services', 2],
+        ['Software Development', 'Application and software development projects', 3],
+        ['Staff Augmentation', 'Technical staffing and resource augmentation', 4],
+        ['Facility Management', 'IT & office facility management services', 5],
+        ['ERP / Cloud / Networking', 'ERP implementation, cloud, and networking infrastructure', 6],
+      ]) ins.run(name, desc, sortOrder, now, now);
+    }
+  }
+
+  if (method === 'GET' && apiPath === '/config/tender-options') {
+    ensureTenderTaxonomy();
+    const portals = db.prepare('SELECT id, domain, label, short_label, base_url, sort_order FROM tender_portals WHERE is_enabled = 1 ORDER BY sort_order ASC, label ASC').all();
+    const categories = db.prepare('SELECT id, name, description, sort_order FROM tender_categories WHERE is_enabled = 1 ORDER BY sort_order ASC, name ASC').all();
+    return sendJson(res, { ok: true, portals, categories });
+  }
+
   // Auth
   if (method === 'POST' && apiPath === '/auth/login') {
     const body = await readJsonBody(req);
@@ -630,6 +683,112 @@ async function handleApi(req, res, urlObj) {
         }
       }
       return sendJson(res, { ok: true, limits: getLimitations(db) });
+    }
+
+    // ---- Tender Portals Management ----
+    if (apiPath === '/admin/tender-portals' || /^\/admin\/tender-portals\/\d+$/.test(apiPath)) {
+      ensureTenderTaxonomy();
+    }
+
+    if (method === 'GET' && apiPath === '/admin/tender-portals') {
+      const items = db.prepare('SELECT * FROM tender_portals ORDER BY sort_order ASC, id ASC').all()
+        .map((r) => ({ ...r, id: Number(r.id), is_enabled: Number(r.is_enabled), sort_order: Number(r.sort_order) }));
+      return sendJson(res, { items });
+    }
+
+    if (method === 'POST' && apiPath === '/admin/tender-portals') {
+      const b = await readJsonBody(req);
+      const domain = String(b.domain || '').trim().toLowerCase().replace(/^https?:\/\//i, '').split('/')[0];
+      const label = String(b.label || '').trim();
+      const shortLabel = String(b.short_label || '').trim() || label;
+      const baseUrl = String(b.base_url || '').trim() || (domain ? `https://${domain}` : '');
+      const isEnabled = b.is_enabled !== undefined ? (Number(b.is_enabled) ? 1 : 0) : 1;
+      const sortOrder = b.sort_order !== undefined && Number.isFinite(Number(b.sort_order)) ? Number(b.sort_order) : 0;
+      if (!domain || !label) return sendJson(res, { error: 'Portal domain and display label are required.' }, 400);
+      if (db.prepare('SELECT id FROM tender_portals WHERE domain = ? LIMIT 1').get(domain)) {
+        return sendJson(res, { error: 'A portal with this domain already exists.' }, 409);
+      }
+      const now = isoNow();
+      const info = db.prepare('INSERT INTO tender_portals (domain, label, short_label, base_url, is_enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+        .run(domain, label, shortLabel, baseUrl, isEnabled, sortOrder, now, now);
+      return sendJson(res, { ok: true, id: Number(info.lastInsertRowid) }, 201);
+    }
+
+    if (method === 'PUT' && (m = apiPath.match(/^\/admin\/tender-portals\/(\d+)$/))) {
+      const id = Number(m[1]);
+      const row = db.prepare('SELECT * FROM tender_portals WHERE id = ? LIMIT 1').get(id);
+      if (!row) return sendJson(res, { error: 'Tender portal not found.' }, 404);
+      const b = await readJsonBody(req);
+      const domain = b.domain !== undefined
+        ? String(b.domain || '').trim().toLowerCase().replace(/^https?:\/\//i, '').split('/')[0]
+        : String(row.domain);
+      const label = b.label !== undefined ? String(b.label || '').trim() : String(row.label);
+      const shortLabel = b.short_label !== undefined ? (String(b.short_label || '').trim() || label) : String(row.short_label);
+      const baseUrl = b.base_url !== undefined ? String(b.base_url || '').trim() : String(row.base_url);
+      const isEnabled = b.is_enabled !== undefined ? (Number(b.is_enabled) ? 1 : 0) : Number(row.is_enabled);
+      const sortOrder = b.sort_order !== undefined && Number.isFinite(Number(b.sort_order)) ? Number(b.sort_order) : Number(row.sort_order);
+      if (!domain || !label) return sendJson(res, { error: 'Portal domain and display label are required.' }, 400);
+      if (db.prepare('SELECT id FROM tender_portals WHERE domain = ? AND id != ? LIMIT 1').get(domain, id)) {
+        return sendJson(res, { error: 'Another portal already uses this domain.' }, 409);
+      }
+      db.prepare('UPDATE tender_portals SET domain = ?, label = ?, short_label = ?, base_url = ?, is_enabled = ?, sort_order = ?, updated_at = ? WHERE id = ?')
+        .run(domain, label, shortLabel, baseUrl, isEnabled, sortOrder, isoNow(), id);
+      return sendJson(res, { ok: true });
+    }
+
+    if (method === 'DELETE' && (m = apiPath.match(/^\/admin\/tender-portals\/(\d+)$/))) {
+      db.prepare('DELETE FROM tender_portals WHERE id = ?').run(Number(m[1]));
+      return sendJson(res, { ok: true });
+    }
+
+    // ---- Tender Categories Management ----
+    if (apiPath === '/admin/tender-categories' || /^\/admin\/tender-categories\/\d+$/.test(apiPath)) {
+      ensureTenderTaxonomy();
+    }
+
+    if (method === 'GET' && apiPath === '/admin/tender-categories') {
+      const items = db.prepare('SELECT * FROM tender_categories ORDER BY sort_order ASC, id ASC').all()
+        .map((r) => ({ ...r, id: Number(r.id), is_enabled: Number(r.is_enabled), sort_order: Number(r.sort_order) }));
+      return sendJson(res, { items });
+    }
+
+    if (method === 'POST' && apiPath === '/admin/tender-categories') {
+      const b = await readJsonBody(req);
+      const name = String(b.name || '').trim();
+      const description = String(b.description || '').trim();
+      const isEnabled = b.is_enabled !== undefined ? (Number(b.is_enabled) ? 1 : 0) : 1;
+      const sortOrder = b.sort_order !== undefined && Number.isFinite(Number(b.sort_order)) ? Number(b.sort_order) : 0;
+      if (!name) return sendJson(res, { error: 'Category name is required.' }, 400);
+      if (db.prepare('SELECT id FROM tender_categories WHERE name = ? LIMIT 1').get(name)) {
+        return sendJson(res, { error: 'A category with this name already exists.' }, 409);
+      }
+      const now = isoNow();
+      const info = db.prepare('INSERT INTO tender_categories (name, description, is_enabled, sort_order, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
+        .run(name, description, isEnabled, sortOrder, now, now);
+      return sendJson(res, { ok: true, id: Number(info.lastInsertRowid) }, 201);
+    }
+
+    if (method === 'PUT' && (m = apiPath.match(/^\/admin\/tender-categories\/(\d+)$/))) {
+      const id = Number(m[1]);
+      const row = db.prepare('SELECT * FROM tender_categories WHERE id = ? LIMIT 1').get(id);
+      if (!row) return sendJson(res, { error: 'Tender category not found.' }, 404);
+      const b = await readJsonBody(req);
+      const name = b.name !== undefined ? String(b.name || '').trim() : String(row.name);
+      const description = b.description !== undefined ? String(b.description || '').trim() : String(row.description);
+      const isEnabled = b.is_enabled !== undefined ? (Number(b.is_enabled) ? 1 : 0) : Number(row.is_enabled);
+      const sortOrder = b.sort_order !== undefined && Number.isFinite(Number(b.sort_order)) ? Number(b.sort_order) : Number(row.sort_order);
+      if (!name) return sendJson(res, { error: 'Category name is required.' }, 400);
+      if (db.prepare('SELECT id FROM tender_categories WHERE name = ? AND id != ? LIMIT 1').get(name, id)) {
+        return sendJson(res, { error: 'Another category already uses this name.' }, 409);
+      }
+      db.prepare('UPDATE tender_categories SET name = ?, description = ?, is_enabled = ?, sort_order = ?, updated_at = ? WHERE id = ?')
+        .run(name, description, isEnabled, sortOrder, isoNow(), id);
+      return sendJson(res, { ok: true });
+    }
+
+    if (method === 'DELETE' && (m = apiPath.match(/^\/admin\/tender-categories\/(\d+)$/))) {
+      db.prepare('DELETE FROM tender_categories WHERE id = ?').run(Number(m[1]));
+      return sendJson(res, { ok: true });
     }
 
     return sendJson(res, { error: 'Admin endpoint not found.' }, 404);

@@ -934,6 +934,41 @@
     }
   });
 
+  async function loadTenderOptions() {
+    try {
+      const res = await fetch('/api/config/tender-options');
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.portals) && data.portals.length > 0 && els.filterPortal) {
+        const prev = els.filterPortal.value;
+        data.portals.forEach((p) => {
+          if (p.domain) PORTAL_LABELS[p.domain] = p.short_label || p.label || p.domain;
+        });
+        els.filterPortal.innerHTML =
+          `<option value="all">All Portals (${data.portals.length})</option>` +
+          data.portals
+            .map((p) => `<option value="${escapeHtml(p.domain)}">${escapeHtml(p.label)}</option>`)
+            .join('');
+        if (prev === 'all' || data.portals.some((p) => p.domain === prev)) {
+          els.filterPortal.value = prev;
+        }
+      }
+      if (Array.isArray(data.categories) && data.categories.length > 0 && els.filterCategory) {
+        const prev = els.filterCategory.value;
+        els.filterCategory.innerHTML =
+          '<option value="all">All Categories</option>' +
+          data.categories
+            .map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)}</option>`)
+            .join('');
+        if (prev === 'all' || data.categories.some((c) => c.name === prev)) {
+          els.filterCategory.value = prev;
+        }
+      }
+    } catch {
+      // Keep static fallback options if main config endpoint is unavailable
+    }
+  }
+
   // Initial Load
-  refreshAll();
+  loadTenderOptions().finally(() => refreshAll());
 })();
